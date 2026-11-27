@@ -6,14 +6,23 @@ with the official 7-Zip command line program (`7zz`), and its interface is built
 [COSMIC Files](https://github.com/pop-os/cosmic-files) is: header menu bar, tabs,
 context drawers, dialogs, toasts and a progress footer.
 
-![Browsing an archive with the details drawer open](res/screenshots/details.png)
+![Browsing from Home into an archive](res/screenshots/browse.png)
 
-| Welcome | Create Archive |
+| Details | Create Archive |
 | --- | --- |
-| ![Welcome page](res/screenshots/welcome.png) | ![Create Archive dialog](res/screenshots/new-archive.png) |
+| ![Details drawer](res/screenshots/details.png) | ![Create Archive dialog](res/screenshots/new-archive.png) |
 
 ## Features
 
+- **Browse to your files like 7-Zip File Manager**: the app opens in the folder you used
+  last (your home folder the first time). Double-click an archive to open it in the same
+  tab; going Up from its top level returns to the folder it is in, with the archive
+  selected. The path bar runs from Home through the archive (`Home › Downloads › demo.7z ›
+  Photos`), a Places sidebar jumps to your usual folders, and Ctrl+L lets you type a
+  location, even one inside an archive such as `~/Downloads/demo.7z/Photos`.
+- **Work on files in a folder**: select files and folders and press **Add** to put them in a
+  new archive; select archives to **Extract**, **Extract Here** or **Test** them. Other files
+  open with their default application, or with "Open as Archive".
 - **Opens everything 7-Zip reads**: 7z, zip, rar, tar, iso, cab, wim, deb, rpm, jar, apk,
   split volumes (`.001`, `.zip.001`) and more. `.tar.gz`, `.tar.xz` and `.tar.bz2` show
   their real contents, not a single `.tar` file (`.tar.zst` too, when your 7-Zip build can
@@ -91,7 +100,8 @@ just check        # clippy, pedantic
 ## Usage
 
 ```
-cosmic-archive-utility [ARCHIVE...]           open archives in tabs
+cosmic-archive-utility                        browse, starting in the last folder
+cosmic-archive-utility [ARCHIVE|FOLDER...]    open archives or folders in tabs
 cosmic-archive-utility --compress FILE...     open the Create Archive dialog with FILE...
 cosmic-archive-utility --extract-here ARCHIVE...  extract next to each archive, then quit
 ```
@@ -104,13 +114,16 @@ Paths may also be `file://` URIs.
 | --- | --- |
 | Ctrl+O / Ctrl+N | Open archive / New archive |
 | Ctrl+E / Ctrl+Shift+E | Extract to… / Extract here |
-| Ctrl+Shift+A | Add files |
+| Ctrl+Shift+A | Add files to the archive, or the selection to a new archive |
 | F2 / Delete | Rename / Delete |
-| Enter, Backspace, Alt+Up | Open item, go up |
+| Enter, Backspace, Alt+Up | Open item, go up (out of an archive at its top level) |
+| Ctrl+Enter | Open folder or archive in a new tab |
+| Ctrl+L | Type a location |
+| Ctrl+H | Show hidden files |
+| Ctrl+T | New tab |
 | Ctrl+F | Search the archive |
 | Ctrl+A | Select all |
 | Ctrl+I | Show details |
-| Ctrl+T | Test integrity |
 | F5 / Ctrl+R | Reload |
 | Ctrl+, | Settings |
 | Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+W | Next tab / Previous tab / Close tab |
@@ -148,7 +161,7 @@ program. The 7-Zip binary is looked up in this order: the Settings value,
 `$ARCHIVE_UTILITY_7ZZ`, the path baked in at build time (`ARCHIVE_UTILITY_7ZZ` when
 compiling), then `7zz` and `7z` in `$PATH`.
 
-Recent archives are kept as state in `~/.local/state/cosmic/io.github.KemonoElite.ArchiveUtility/`.
+Recent archives and the last folder are kept as state in `~/.local/state/cosmic/io.github.KemonoElite.ArchiveUtility/`.
 
 ## How the code is organised
 
@@ -158,7 +171,8 @@ The layout follows COSMIC Files, so its conventions carry over.
 | --- | --- | --- |
 | `src/main.rs`, `src/lib.rs` | Logging, localization, command line, `cosmic::app::run` | same |
 | `src/app.rs` | `Application`: `Action`, `Message`, `DialogPage`, `ContextPage`, menus, drawers, dialogs, footer, subscriptions | `src/app.rs` |
-| `src/tab.rs` | One open archive: tree, folder, selection, sorting, list view, `tab::Message` / `tab::Command` | `src/tab.rs` |
+| `src/tab.rs` | One tab, a folder on disk or an open archive: tree, location, selection, sorting, list view, `tab::Message` / `tab::Command` | `src/tab.rs` |
+| `src/folder.rs` | Listing folders, archive detection, resolving typed paths into archives | `src/scan/` |
 | `src/menu.rs` | Responsive menu bar and right-click menu | `src/menu.rs` |
 | `src/key_bind.rs` | Keyboard shortcuts | `src/key_bind.rs` |
 | `src/config.rs` | `Config` and `State` (`CosmicConfigEntry`) | `src/config.rs` |

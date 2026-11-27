@@ -42,6 +42,50 @@ impl MenuAction for TabAction {
     }
 }
 
+/// Right-click menu entries for a folder on disk.
+fn folder_context_menu(tab: &Tab, children: &mut Vec<menu::Item<TabAction, String>>) {
+    let item = |label: String, action: Action| menu::Item::Button(label, None, TabAction(action));
+    let selected = tab.selected_count();
+    let selected_dirs = tab.selected().filter(|i| i.is_dir).count();
+    let selected_archives = tab.selected().filter(|i| i.is_archive).count();
+
+    if selected == 0 {
+        children.push(item(fl!("new-archive"), Action::NewArchive));
+        children.push(menu::Item::Divider);
+        children.push(item(fl!("select-all"), Action::SelectAll));
+        children.push(menu::Item::CheckBox(
+            fl!("show-hidden"),
+            None,
+            tab.show_hidden,
+            TabAction(Action::ToggleShowHidden),
+        ));
+        children.push(item(fl!("reload"), Action::Reload));
+        return;
+    }
+
+    if selected == 1 && selected_dirs == 1 {
+        children.push(item(fl!("open-folder"), Action::Open));
+    } else {
+        children.push(item(fl!("open-item"), Action::Open));
+    }
+    if selected == 1 && selected_dirs == 0 && selected_archives == 0 {
+        children.push(item(fl!("open-as-archive"), Action::OpenAsArchive));
+    }
+    if selected_archives + selected_dirs > 0 {
+        children.push(item(fl!("open-in-new-tab"), Action::OpenInNewTab));
+    }
+    children.push(menu::Item::Divider);
+    if selected_archives > 0 {
+        children.push(item(fl!("extract-to"), Action::ExtractTo));
+        children.push(item(fl!("extract-here"), Action::ExtractHere));
+        children.push(item(fl!("test-archive"), Action::TestArchive));
+        children.push(menu::Item::Divider);
+    }
+    children.push(item(fl!("add-to-archive"), Action::AddFiles));
+    children.push(menu::Item::Divider);
+    children.push(item(fl!("show-details"), Action::ToggleDetails));
+}
+
 /// The right-click menu of the item list.
 pub fn context_menu(
     tab: &Tab,
@@ -61,7 +105,9 @@ pub fn context_menu(
     let writable = tab.is_writable();
 
     let mut children: Vec<menu::Item<TabAction, String>> = Vec::new();
-    if selected > 0 {
+    if !tab.is_archive() {
+        folder_context_menu(tab, &mut children);
+    } else if selected > 0 {
         if selected == 1 && selected_dirs == 1 {
             children.push(item(fl!("open-folder"), Action::Open));
         } else if selected_dirs == 0 {
@@ -109,8 +155,14 @@ pub fn menu_bar<'a>(
     recents: &[PathBuf],
 ) -> Element<'a, Message> {
     let ready = tab_opt.is_some_and(Tab::is_ready);
+    let in_archive = tab_opt.is_some_and(|t| t.is_ready() && t.is_archive());
     let writable = tab_opt.is_some_and(Tab::is_writable);
     let selected = tab_opt.map_or(0, Tab::selected_count);
+    let selected_archives = tab_opt.map_or(0, |t| t.selected().filter(|i| i.is_archive).count());
+    // Extracting works on the open archive, or on archives selected in a folder
+    let can_extract = in_archive || selected_archives > 0;
+    // In a folder, "Add" puts the selection in a new archive
+    let can_add = writable || (ready && !in_archive && selected > 0);
     let sort = tab_opt.map(|tab| tab.sort);
     let sort_item = |label, heading, ascending| {
         menu::Item::CheckBox(
@@ -122,6 +174,9 @@ pub fn menu_bar<'a>(
     };
 
     let mut file_menu = vec![
+        menu::Item::Button(fl!("new-tab"), None, Action::TabNew),
+        menu::Item::Button(fl!("go-to-location"), None, Action::EditLocation),
+        menu::Item::Divider,
         menu::Item::Button(fl!("menu-open"), None, Action::OpenArchive),
         menu::Item::Button(fl!("menu-new"), None, Action::NewArchive),
     ];
@@ -147,10 +202,10 @@ pub fn menu_bar<'a>(
     }
     file_menu.extend([
         menu::Item::Divider,
-        menu_button_optional(fl!("extract-to"), Action::ExtractTo, ready),
-        menu_button_optional(fl!("extract-here"), Action::ExtractHere, ready),
+        menu_button_optional(fl!("extract-to"), Action::ExtractTo, can_extract),
+        menu_button_optional(fl!("extract-here"), Action::ExtractHere, can_extract),
         menu::Item::Divider,
-        menu_button_optional(fl!("test-archive"), Action::TestArchive, ready),
+        menu_button_optional(fl!("test-archive"), Action::TestArchive, can_extract),
         menu_button_optional(fl!("reload"), Action::Reload, tab_opt.is_some()),
         menu::Item::Divider,
         menu_button_optional(fl!("close-tab"), Action::TabClose, tab_opt.is_some()),
@@ -171,7 +226,11 @@ pub fn menu_bar<'a>(
                 (
                     fl!("edit"),
                     vec![
-                        menu_button_optional(fl!("add-files"), Action::AddFiles, writable),
+                        if in_archive {
+                            menu_button_optional(fl!("add-files"), Action::AddFiles, writable)
+                        } else {
+                            menu_button_optional(fl!("add-to-archive"), Action::AddFiles, can_add)
+                        },
                         menu_button_optional(fl!("add-folder"), Action::AddFolder, writable),
                         menu::Item::Divider,
                         menu_button_optional(
@@ -204,6 +263,12 @@ pub fn menu_bar<'a>(
                                 sort_item(fl!("sort-smallest-to-largest"), Heading::Size, true),
                                 sort_item(fl!("sort-largest-to-smallest"), Heading::Size, false),
                             ],
+                        ),
+                        menu::Item::CheckBox(
+                            fl!("show-hidden"),
+                            None,
+                            config.show_hidden,
+                            Action::ToggleShowHidden,
                         ),
                         menu::Item::CheckBox(
                             fl!("folders-first"),

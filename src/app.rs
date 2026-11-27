@@ -21,6 +21,7 @@ use cosmic::{Application, ApplicationExt, Element, cosmic_theme, executor, theme
 use crate::archive::{ArchiveFormat, CompressionLevel, OPEN_GLOBS, file_name, join, parent};
 use crate::config::{AppTheme, Config, ExtractLayout, OverwriteMode, State};
 use crate::dnd::DroppedFiles;
+use crate::folder::{self, FsEntry};
 use crate::key_bind::key_binds;
 use crate::operation::{Operation, Outcome};
 use crate::sevenzip::{self, Controller};
@@ -48,6 +49,7 @@ pub enum Action {
     AddFolder,
     ClearRecents,
     Delete,
+    EditLocation,
     ExtractHere,
     ExtractTo,
     GoUp,
@@ -56,6 +58,8 @@ pub enum Action {
     NewArchive,
     Open,
     OpenArchive,
+    OpenAsArchive,
+    OpenInNewTab,
     OpenRecent(usize),
     Quit,
     Reload,
@@ -65,11 +69,13 @@ pub enum Action {
     SetSort(Heading, bool),
     Settings,
     TabClose,
+    TabNew,
     TabNext,
     TabPrev,
     TestArchive,
     ToggleDetails,
     ToggleFoldersFirst,
+    ToggleShowHidden,
 }
 
 impl MenuAction for Action {
@@ -182,6 +188,7 @@ pub enum Message {
         Result<Arc<crate::archive::Listing>, sevenzip::Error>,
     ),
     ModifiersChanged(Modifiers),
+    Scanned(Entity, PathBuf, Result<Vec<FsEntry>, String>),
     None,
     OpenPath(PathBuf),
     OperationCancelAll,
@@ -215,6 +222,7 @@ pub struct App {
     key_binds: HashMap<KeyBind, Action>,
     modifiers: Modifiers,
     tab_model: segmented_button::SingleSelectModel,
+    nav_model: segmented_button::SingleSelectModel,
     context_page: ContextPage,
     dialog_pages: VecDeque<DialogPage>,
     dialog_text_input: widget::Id,
@@ -285,6 +293,57 @@ fn file_chooser(chooser: Chooser, folders: bool, multiple: bool, title: String) 
             Err(err) => Message::ChooserFailed(err.to_string()),
         }
     })
+}
+
+/// The sidebar: home, the usual user folders and the filesystem root.
+fn places_model() -> segmented_button::SingleSelectModel {
+    let mut model = segmented_button::ModelBuilder::default().build();
+    let places = [
+        (fl!("home"), "user-home-symbolic", dirs::home_dir()),
+        (fl!("desktop"), "user-desktop-symbolic", dirs::desktop_dir()),
+        (
+            fl!("documents"),
+            "folder-documents-symbolic",
+            dirs::document_dir(),
+        ),
+        (
+            fl!("downloads"),
+            "folder-download-symbolic",
+            dirs::download_dir(),
+        ),
+        (fl!("music"), "folder-music-symbolic", dirs::audio_dir()),
+        (
+            fl!("pictures"),
+            "folder-pictures-symbolic",
+            dirs::picture_dir(),
+        ),
+        (fl!("videos"), "folder-videos-symbolic", dirs::video_dir()),
+        (
+            fl!("filesystem"),
+            "drive-harddisk-system-symbolic",
+            Some(PathBuf::from("/")),
+        ),
+    ];
+    let mut seen = Vec::new();
+    for (label, icon_name, path) in places {
+        let Some(path) = path.filter(|p| p.is_dir() && !seen.contains(p)) else {
+            continue;
+        };
+        seen.push(path.clone());
+        model
+            .insert()
+            .text(label)
+            .icon(icon::from_name(icon_name).size(16).icon())
+            .data(path);
+    }
+    model
+}
+
+/// The file name of a path, for checking its extension.
+fn tab_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Opens a file or folder with its default application.
@@ -366,29 +425,110 @@ impl App {
         let existing = self.tab_model.iter().find(|e| {
             self.tab_model
                 .data::<Tab>(*e)
-                .is_some_and(|t| t.path == path)
+                .is_some_and(|t| t.is_archive() && t.path == path)
         });
         if let Some(entity) = existing {
             self.tab_model.activate(entity);
             return self.update_title();
         }
 
-        self.remember_recent(&path);
-        let tab = Tab::new(path, self.config.folders_first, self.config.single_click);
+        let tab = Tab::new_archive(
+            path,
+            self.config.folders_first,
+            self.config.single_click,
+            self.config.show_hidden,
+        );
+        self.insert_tab(tab)
+    }
+
+    /// Opens a tab browsing `dir`.
+    fn open_folder(&mut self, dir: PathBuf) -> Task<Message> {
+        let tab = Tab::new_folder(
+            dir,
+            self.config.folders_first,
+            self.config.single_click,
+            self.config.show_hidden,
+        );
+        self.insert_tab(tab)
+    }
+
+    fn insert_tab(&mut self, tab: Tab) -> Task<Message> {
+        let entity = self.tab_model.insert().data(tab).closable().activate().id();
+        self.sync_tab_header(entity);
+        Task::batch([self.load_tab(entity), self.update_title()])
+    }
+
+    /// Updates a tab's label and icon after it moved between folders and archives.
+    fn sync_tab_header(&mut self, entity: Entity) {
+        let Some(tab) = self.tab_model.data::<Tab>(entity) else {
+            return;
+        };
         let title = tab.title.clone();
-        let entity = self
+        let icon_name = if tab.is_archive() {
+            "package-x-generic-symbolic"
+        } else {
+            "folder-symbolic"
+        };
+        self.tab_model.text_set(entity, title);
+        self.tab_model
+            .icon_set(entity, icon::from_name(icon_name).size(16).icon());
+        if self.tab_model.is_active(entity) {
+            self.sync_nav();
+        }
+    }
+
+    /// Highlights the place in the sidebar that the active tab is browsing.
+    fn sync_nav(&mut self) {
+        let dir = self
             .tab_model
-            .insert()
-            .text(title)
-            .icon(
-                icon::from_name("package-x-generic-symbolic")
-                    .size(16)
-                    .icon(),
-            )
-            .data(tab)
-            .closable()
-            .activate()
-            .id();
+            .active_data::<Tab>()
+            .filter(|t| !t.is_archive())
+            .map(|t| t.dir.clone());
+        let place = dir.and_then(|dir| {
+            self.nav_model
+                .iter()
+                .find(|&id| self.nav_model.data::<PathBuf>(id) == Some(&dir))
+        });
+        match place {
+            Some(id) => self.nav_model.activate(id),
+            None => {
+                let active = self.nav_model.active();
+                segmented_button::Selectable::deactivate(&mut self.nav_model, active);
+            }
+        }
+    }
+
+    /// Goes to a typed location: a folder, an archive, or a folder inside an archive.
+    fn navigate(&mut self, entity: Entity, path: PathBuf) -> Task<Message> {
+        let path = if path.is_relative() {
+            self.tab_model
+                .data::<Tab>(entity)
+                .map_or_else(|| path.clone(), |t| t.containing_dir().join(&path))
+        } else {
+            path
+        };
+        let Some((target, inner)) = folder::resolve(&path) else {
+            let text = fl!("location-not-found", path = path.display().to_string());
+            return self.toast(widget::Toast::new(text));
+        };
+        let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
+            return Task::none();
+        };
+        if target.is_dir() {
+            tab.set_folder(target);
+        } else if inner.is_empty() && !folder::is_archive_name(&tab_name(&target)) {
+            // An ordinary file: show it in its folder
+            tab.select_after_load = Some(target.clone());
+            tab.set_folder(
+                target
+                    .parent()
+                    .map_or_else(|| PathBuf::from("/"), Path::to_path_buf),
+            );
+        } else {
+            tab.set_archive(target);
+            tab.cwd = inner;
+        }
+        self.sync_tab_header(entity);
         Task::batch([self.load_tab(entity), self.update_title()])
     }
 
@@ -396,6 +536,17 @@ impl App {
         let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
             return Task::none();
         };
+        if !tab.is_archive() {
+            // A folder being refreshed keeps showing its items until the new list arrives
+            let dir = tab.dir.clone();
+            return cosmic::task::future(async move {
+                let scan_dir = dir.clone();
+                let result = tokio::task::spawn_blocking(move || folder::scan(&scan_dir))
+                    .await
+                    .unwrap_or_else(|err| Err(err.to_string()));
+                Message::Scanned(entity, dir, result)
+            });
+        }
         tab.status = tab::Status::Loading;
         let path = tab.path.clone();
         let password = tab.password.clone();
@@ -418,10 +569,36 @@ impl App {
             .filter(|e| {
                 self.tab_model
                     .data::<Tab>(*e)
-                    .is_some_and(|t| t.path == archive)
+                    .is_some_and(|t| t.is_archive() && t.path == archive)
             })
             .collect();
         Task::batch(entities.into_iter().map(|e| self.load_tab(e)))
+    }
+
+    /// Lists `dir` again in every tab browsing it, selecting `select` if given.
+    /// Returns whether any tab shows that folder.
+    fn refresh_folder(&mut self, dir: &Path, select: Option<PathBuf>) -> (Task<Message>, bool) {
+        let entities: Vec<Entity> = self
+            .tab_model
+            .iter()
+            .filter(|e| {
+                self.tab_model
+                    .data::<Tab>(*e)
+                    .is_some_and(|t| !t.is_archive() && t.dir == dir)
+            })
+            .collect();
+        let shown = !entities.is_empty();
+        let mut tasks = Vec::new();
+        for entity in entities {
+            if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                tab.select_after_load.clone_from(&select);
+                for item in &mut tab.items {
+                    item.selected = false;
+                }
+            }
+            tasks.push(self.load_tab(entity));
+        }
+        (Task::batch(tasks), shown)
     }
 
     fn operation(&mut self, operation: Operation) -> Task<Message> {
@@ -461,6 +638,27 @@ impl App {
         let Some(tab) = self.tab_model.data::<Tab>(entity) else {
             return Task::none();
         };
+        if !tab.is_archive() {
+            // Archives selected in a folder, extracted whole
+            let archives = tab.selected_archives();
+            let tasks: Vec<_> = archives
+                .into_iter()
+                .map(|archive| {
+                    let tarball = folder::is_tarball_name(&tab_name(&archive));
+                    self.operation(Operation::Extract {
+                        archive,
+                        password: None,
+                        tarball,
+                        entries: Vec::new(),
+                        strip_prefix: String::new(),
+                        dest: dest.clone(),
+                        layout: self.config.extract_layout,
+                        overwrite: self.config.overwrite,
+                    })
+                })
+                .collect();
+            return Task::batch(tasks);
+        }
         let Some(listing) = &tab.listing else {
             return Task::none();
         };
@@ -510,11 +708,18 @@ impl App {
         self.operation_with_password(operation, needs_password)
     }
 
-    fn new_archive_dialog(&mut self, sources: Vec<PathBuf>) -> Task<Message> {
-        let dest = sources
-            .first()
-            .and_then(|p| p.parent())
-            .map(Path::to_path_buf)
+    fn new_archive_dialog(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest: Option<PathBuf>,
+    ) -> Task<Message> {
+        let dest = dest
+            .or_else(|| {
+                sources
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+            })
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
         let name = match &sources[..] {
@@ -547,6 +752,15 @@ impl App {
         match action {
             Action::About => return self.update(Message::ToggleContextPage(ContextPage::About)),
             Action::AddFiles | Action::AddFolder => {
+                // In a folder, "Add" puts the selection into a new archive, like 7-Zip
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && !tab.is_archive()
+                    && tab.is_ready()
+                {
+                    let sources = tab.selected_fs_paths();
+                    let dest = Some(tab.dir.clone());
+                    return self.new_archive_dialog(sources, dest);
+                }
                 if self.tab(Some(entity)).is_some_and(|(_, t)| t.is_writable()) {
                     let folders = action == Action::AddFolder;
                     let title = if folders {
@@ -572,10 +786,7 @@ impl App {
                 if let Some((_, tab)) = self.tab(Some(entity))
                     && tab.is_ready()
                 {
-                    let dest = tab
-                        .path
-                        .parent()
-                        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+                    let dest = tab.containing_dir();
                     return self.extract(entity, dest);
                 }
             }
@@ -592,7 +803,10 @@ impl App {
             Action::GoUp => return self.tab_message(Some(entity), tab::Message::GoUp),
             Action::ItemDown => return self.tab_message(Some(entity), tab::Message::ItemDown),
             Action::ItemUp => return self.tab_message(Some(entity), tab::Message::ItemUp),
-            Action::NewArchive => return self.new_archive_dialog(Vec::new()),
+            Action::NewArchive => {
+                let dest = self.tab(Some(entity)).map(|(_, t)| t.containing_dir());
+                return self.new_archive_dialog(Vec::new(), dest);
+            }
             Action::Open => return self.tab_message(Some(entity), tab::Message::Open),
             Action::OpenArchive => {
                 return file_chooser(Chooser::OpenArchives, false, true, fl!("choose-archive"));
@@ -650,6 +864,22 @@ impl App {
             Action::TestArchive => {
                 if let Some((_, tab)) = self.tab(Some(entity))
                     && tab.is_ready()
+                    && !tab.is_archive()
+                {
+                    let archives = tab.selected_archives();
+                    let tasks: Vec<_> = archives
+                        .into_iter()
+                        .map(|archive| {
+                            self.operation(Operation::Test {
+                                archive,
+                                password: None,
+                            })
+                        })
+                        .collect();
+                    return Task::batch(tasks);
+                }
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && tab.is_ready()
                 {
                     let needs_password = tab.needs_password_for_selection();
                     let operation = Operation::Test {
@@ -670,6 +900,61 @@ impl App {
                 config_set!(self, folders_first, !self.config.folders_first);
                 self.apply_tab_options();
             }
+            Action::ToggleShowHidden => {
+                config_set!(self, show_hidden, !self.config.show_hidden);
+                self.apply_tab_options();
+            }
+            Action::EditLocation => {
+                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                    tab.location_input = Some(tab.location_text());
+                    let id = tab.location_id.clone();
+                    return Task::batch([
+                        widget::text_input::focus(id.clone()),
+                        widget::text_input::select_all(id),
+                    ]);
+                }
+                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+                return self.open_folder(home);
+            }
+            Action::OpenAsArchive => {
+                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                    && !tab.is_archive()
+                    && let [path] = &tab.selected_fs_paths()[..]
+                {
+                    tab.set_archive(path.clone());
+                    self.sync_tab_header(entity);
+                    return Task::batch([self.load_tab(entity), self.update_title()]);
+                }
+            }
+            Action::OpenInNewTab => {
+                let Some((_, tab)) = self.tab(Some(entity)) else {
+                    return Task::none();
+                };
+                let targets: Vec<(PathBuf, bool)> = tab
+                    .selected()
+                    .filter(|i| i.is_dir || i.is_archive)
+                    .filter_map(|i| Some((i.fs_path.clone()?, i.is_dir)))
+                    .collect();
+                let tasks: Vec<_> = targets
+                    .into_iter()
+                    .map(|(path, is_dir)| {
+                        if is_dir {
+                            self.open_folder(path)
+                        } else {
+                            self.open_archive(path)
+                        }
+                    })
+                    .collect();
+                return Task::batch(tasks);
+            }
+            Action::TabNew => {
+                let dir = self
+                    .tab(Some(entity))
+                    .map(|(_, t)| t.containing_dir())
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                return self.open_folder(dir);
+            }
         }
         Task::none()
     }
@@ -678,7 +963,11 @@ impl App {
         let entities: Vec<Entity> = self.tab_model.iter().collect();
         for entity in entities {
             if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
-                tab.set_options(self.config.folders_first, self.config.single_click);
+                tab.set_options(
+                    self.config.folders_first,
+                    self.config.single_click,
+                    self.config.show_hidden,
+                );
             }
         }
     }
@@ -689,8 +978,13 @@ impl App {
         let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
             return Task::none();
         };
+        let was_archive = (tab.is_archive(), tab.title.clone());
         let commands = tab.update(message, modifiers);
         let scrollable_id = tab.scrollable_id.clone();
+        let location_id = tab.location_id.clone();
+        if was_archive != (tab.is_archive(), tab.title.clone()) {
+            self.sync_tab_header(entity);
+        }
         let mut tasks = Vec::with_capacity(commands.len() + 1);
         for command in commands {
             match command {
@@ -699,6 +993,13 @@ impl App {
                 }
                 tab::Command::OpenEntry(path) => tasks.push(self.open_entry(entity, &path)),
                 tab::Command::Reload => tasks.push(self.load_tab(entity)),
+                tab::Command::OpenFile(path) => open_path(&path),
+                tab::Command::OpenArchiveTab(path) => tasks.push(self.open_archive(path)),
+                tab::Command::Navigate(path) => tasks.push(self.navigate(entity, path)),
+                tab::Command::FocusLocation => {
+                    tasks.push(widget::text_input::focus(location_id.clone()));
+                    tasks.push(widget::text_input::select_all(location_id.clone()));
+                }
                 tab::Command::ScrollTo(y) => tasks.push(scrollable::scroll_to(
                     scrollable_id.clone(),
                     AbsoluteOffset {
@@ -747,6 +1048,8 @@ impl App {
                         if self.config.open_folder_after_extract && !self.exit_when_idle {
                             open_path(&folder);
                         }
+                        let (refresh, _) = self.refresh_folder(dest, outcome.path.clone());
+                        tasks.push(refresh);
                         let toast = widget::Toast::new(operation.completed_text())
                             .action(fl!("show-in-folder"), move |_| {
                                 Message::OpenPath(folder.clone())
@@ -755,7 +1058,13 @@ impl App {
                     }
                     Operation::Create { output, .. } => {
                         tasks.push(self.toast(widget::Toast::new(operation.completed_text())));
-                        tasks.push(self.open_archive(output.clone()));
+                        // Show the new archive in the folder it was made in, or open it
+                        let dir = output.parent().map(Path::to_path_buf).unwrap_or_default();
+                        let (refresh, shown) = self.refresh_folder(&dir, Some(output.clone()));
+                        tasks.push(refresh);
+                        if !shown {
+                            tasks.push(self.open_archive(output.clone()));
+                        }
                     }
                     _ => {
                         tasks.push(self.toast(widget::Toast::new(operation.completed_text())));
@@ -891,6 +1200,80 @@ impl App {
         .into()
     }
 
+    /// Details of the selected files and folders on disk.
+    fn folder_details(tab: &Tab) -> Element<'_, Message> {
+        let selected: Vec<&tab::Item> = tab.selected().collect();
+        let mut sections: Vec<Element<'_, Message>> = Vec::new();
+        match &selected[..] {
+            [] => {
+                let files = tab.items.iter().filter(|i| !i.is_dir).count();
+                let folders = tab.items.len() - files;
+                sections.push(
+                    settings::section()
+                        .title(tab.title.clone())
+                        .add(settings::item(
+                            fl!("path"),
+                            widget::text::body(tab.dir.display().to_string()),
+                        ))
+                        .add(settings::item(
+                            fl!("files"),
+                            widget::text::body(files.to_string()),
+                        ))
+                        .add(settings::item(
+                            fl!("folders"),
+                            widget::text::body(folders.to_string()),
+                        ))
+                        .into(),
+                );
+            }
+            [item] => {
+                let mut section = settings::section().title(item.name.clone());
+                if let Some(path) = &item.fs_path {
+                    section = section.add(settings::item(
+                        fl!("path"),
+                        widget::text::body(path.display().to_string()),
+                    ));
+                }
+                if !item.is_dir {
+                    section = section.add(settings::item(
+                        fl!("size"),
+                        widget::text::body(format_size(item.size)),
+                    ));
+                }
+                if let Some(modified) = &item.modified {
+                    section = section.add(settings::item(
+                        fl!("modified"),
+                        widget::text::body(modified.clone()),
+                    ));
+                }
+                if item.is_archive {
+                    section = section.add(settings::item(
+                        fl!("type"),
+                        widget::text::body(fl!("archive")),
+                    ));
+                }
+                sections.push(section.into());
+            }
+            items => {
+                let size: u64 = items.iter().filter(|i| !i.is_dir).map(|i| i.size).sum();
+                sections.push(
+                    settings::section()
+                        .title(fl!("selection"))
+                        .add(settings::item(
+                            fl!("contents"),
+                            widget::text::body(fl!("items", items = items.len())),
+                        ))
+                        .add(settings::item(
+                            fl!("size"),
+                            widget::text::body(format_size(size)),
+                        ))
+                        .into(),
+                );
+            }
+        }
+        settings::view_column(sections).into()
+    }
+
     fn details(&self) -> Element<'_, Message> {
         let yes_no = |value: bool| if value { fl!("yes") } else { fl!("no") };
         let mut sections = Vec::new();
@@ -898,6 +1281,9 @@ impl App {
         let Some((_, tab)) = self.tab(None) else {
             return widget::text::body(fl!("no-files-selected")).into();
         };
+        if !tab.is_archive() {
+            return Self::folder_details(tab);
+        }
         let Some(listing) = &tab.listing else {
             return widget::text::body(fl!("loading-archive")).into();
         };
@@ -1410,6 +1796,7 @@ impl Application for App {
             key_binds: key_binds(),
             modifiers: Modifiers::empty(),
             tab_model: segmented_button::ModelBuilder::default().build(),
+            nav_model: places_model(),
             context_page: ContextPage::Details,
             dialog_pages: VecDeque::new(),
             dialog_text_input: widget::Id::new("Dialog Text Input"),
@@ -1428,8 +1815,25 @@ impl Application for App {
         };
 
         let mut tasks = vec![app.detect_seven_zip(), app.update_title()];
-        for archive in flags.archives {
-            tasks.push(app.open_archive(archive));
+        let start_browsing =
+            flags.archives.is_empty() && flags.compress.is_empty() && flags.extract_here.is_empty();
+        for path in flags.archives {
+            if path.is_dir() {
+                tasks.push(app.open_folder(std::fs::canonicalize(&path).unwrap_or(path)));
+            } else {
+                tasks.push(app.open_archive(path));
+            }
+        }
+        if start_browsing {
+            // Start where the last session left off, like 7-Zip
+            let dir = app
+                .state
+                .last_folder
+                .clone()
+                .filter(|d| d.is_dir())
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("/"));
+            tasks.push(app.open_folder(dir));
         }
         if !flags.extract_here.is_empty() {
             app.exit_when_idle = true;
@@ -1438,23 +1842,7 @@ impl Application for App {
                 let dest = archive
                     .parent()
                     .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-                let tarball = {
-                    let name = archive.to_string_lossy().to_ascii_lowercase();
-                    [
-                        ".tar.gz",
-                        ".tgz",
-                        ".tar.xz",
-                        ".txz",
-                        ".tar.bz2",
-                        ".tbz2",
-                        ".tbz",
-                        ".tar.zst",
-                        ".tzst",
-                        ".tar.lzma",
-                    ]
-                    .iter()
-                    .any(|ext| name.ends_with(ext))
-                };
+                let tarball = folder::is_tarball_name(&tab_name(&archive));
                 let operation = Operation::Extract {
                     archive,
                     password: None,
@@ -1474,10 +1862,28 @@ impl Application for App {
                 .into_iter()
                 .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
                 .collect();
-            tasks.push(app.new_archive_dialog(sources));
+            tasks.push(app.new_archive_dialog(sources, None));
         }
 
         (app, Task::batch(tasks))
+    }
+
+    fn nav_model(&self) -> Option<&segmented_button::SingleSelectModel> {
+        Some(&self.nav_model)
+    }
+
+    fn on_nav_select(&mut self, id: Entity) -> Task<Self::Message> {
+        let Some(dir) = self.nav_model.data::<PathBuf>(id).cloned() else {
+            return Task::none();
+        };
+        if self.core.is_condensed() {
+            self.core.nav_bar_set_toggled(false);
+        }
+        let entity = self.tab_model.active();
+        if self.tab_model.data::<Tab>(entity).is_none() {
+            return self.open_folder(dir);
+        }
+        self.tab_message(Some(entity), tab::Message::GoToFolder(dir))
     }
 
     fn on_app_exit(&mut self) -> Option<Message> {
@@ -1713,9 +2119,17 @@ impl Application for App {
             }
             Message::Listed(entity, path, result) => {
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                    && tab.is_archive()
                     && tab.path == path
                 {
+                    let ok = result.is_ok();
                     tab.set_listing(result);
+                    if ok {
+                        self.remember_recent(&path);
+                    }
+                    let Some(tab) = self.tab_model.data::<Tab>(entity) else {
+                        return Task::none();
+                    };
                     let focus_password = matches!(tab.status, tab::Status::Locked { .. });
                     let password_id = tab.password_id.clone();
                     let mut tasks = vec![self.update_title()];
@@ -1726,6 +2140,26 @@ impl Application for App {
                 }
             }
             Message::ModifiersChanged(modifiers) => self.modifiers = modifiers,
+            Message::Scanned(entity, dir, result) => {
+                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                    && !tab.is_archive()
+                    && tab.dir == dir
+                {
+                    let ok = result.is_ok();
+                    tab.set_folder_entries(result);
+                    if ok && self.state.last_folder.as_ref() != Some(&dir) {
+                        match &self.state_handler {
+                            Some(handler) => {
+                                if let Err(err) = self.state.set_last_folder(handler, Some(dir)) {
+                                    log::warn!("failed to save last folder: {err}");
+                                }
+                            }
+                            None => self.state.last_folder = Some(dir),
+                        }
+                    }
+                    return self.update_title();
+                }
+            }
             Message::None | Message::OperationTick => {}
             Message::OpenPath(path) => open_path(&path),
             Message::OperationCancelAll => {
@@ -1787,6 +2221,7 @@ impl Application for App {
             }
             Message::TabActivate(entity) => {
                 self.tab_model.activate(entity);
+                self.sync_nav();
                 let mut tasks = vec![self.update_title()];
                 if let Some(tab) = self.tab_model.data::<Tab>(entity) {
                     self.search_active = !tab.search.is_empty();
@@ -2095,25 +2530,46 @@ impl Application for App {
             );
         }
 
-        if tab.is_writable() {
+        if tab.is_archive() {
+            if tab.is_writable() {
+                elements.push(
+                    widget::tooltip(
+                        widget::button::icon(icon::from_name("list-add-symbolic"))
+                            .on_press(Message::Action(None, Action::AddFiles))
+                            .padding(8),
+                        widget::text::body(fl!("add-files")),
+                        widget::tooltip::Position::Bottom,
+                    )
+                    .into(),
+                );
+            }
+            elements.push(
+                widget::button::suggested(fl!("extract"))
+                    .leading_icon(icon::from_name("folder-download-symbolic").size(16))
+                    .on_press(Message::Action(None, Action::ExtractTo))
+                    .into(),
+            );
+        } else {
+            // In a folder: compress the selection, or extract the selected archives
+            let selected = tab.selected_count() > 0;
+            let archives = tab.selected().any(|i| i.is_archive);
             elements.push(
                 widget::tooltip(
                     widget::button::icon(icon::from_name("list-add-symbolic"))
-                        .on_press(Message::Action(None, Action::AddFiles))
+                        .on_press_maybe(selected.then_some(Message::Action(None, Action::AddFiles)))
                         .padding(8),
-                    widget::text::body(fl!("add-files")),
+                    widget::text::body(fl!("add-to-archive")),
                     widget::tooltip::Position::Bottom,
                 )
                 .into(),
             );
+            elements.push(
+                widget::button::suggested(fl!("extract"))
+                    .leading_icon(icon::from_name("folder-download-symbolic").size(16))
+                    .on_press_maybe(archives.then_some(Message::Action(None, Action::ExtractTo)))
+                    .into(),
+            );
         }
-
-        elements.push(
-            widget::button::suggested(fl!("extract"))
-                .leading_icon(icon::from_name("folder-download-symbolic").size(16))
-                .on_press(Message::Action(None, Action::ExtractTo))
-                .into(),
-        );
 
         elements
     }

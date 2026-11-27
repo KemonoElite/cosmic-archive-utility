@@ -32,6 +32,7 @@ pub fn key_binds() -> HashMap<KeyBind, Action> {
     bind!([], Key::Named(Named::Backspace), GoUp);
     bind!([Alt], Key::Named(Named::ArrowUp), GoUp);
     bind!([Alt], Key::Named(Named::ArrowLeft), GoUp);
+    bind!([Ctrl], Key::Named(Named::Enter), OpenInNewTab);
     bind!([], Key::Named(Named::F5), Reload);
     bind!([Ctrl], Key::Character("r".into()), Reload);
     bind!([Ctrl], Key::Character("a".into()), SelectAll);
@@ -45,11 +46,13 @@ pub fn key_binds() -> HashMap<KeyBind, Action> {
     bind!([Ctrl, Shift], Key::Character("a".into()), AddFiles);
     bind!([], Key::Named(Named::F2), Rename);
     bind!([], Key::Named(Named::Delete), Delete);
-    bind!([Ctrl], Key::Character("t".into()), TestArchive);
+    bind!([Ctrl], Key::Character("h".into()), ToggleShowHidden);
+    bind!([Ctrl], Key::Character("l".into()), EditLocation);
     bind!([Ctrl], Key::Character("i".into()), ToggleDetails);
 
     // Window
     bind!([Ctrl], Key::Character(",".into()), Settings);
+    bind!([Ctrl], Key::Character("t".into()), TabNew);
     bind!([Ctrl], Key::Character("w".into()), TabClose);
     bind!([Ctrl], Key::Named(Named::Tab), TabNext);
     bind!([Ctrl, Shift], Key::Named(Named::Tab), TabPrev);

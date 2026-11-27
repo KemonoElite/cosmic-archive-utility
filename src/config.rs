@@ -96,6 +96,7 @@ pub struct Config {
     pub show_details: bool,
     pub folders_first: bool,
     pub single_click: bool,
+    pub show_hidden: bool,
     pub extract_layout: ExtractLayout,
     pub overwrite: OverwriteMode,
     pub open_folder_after_extract: bool,
@@ -112,6 +113,7 @@ impl Default for Config {
             show_details: false,
             folders_first: true,
             single_click: false,
+            show_hidden: false,
             extract_layout: ExtractLayout::Smart,
             overwrite: OverwriteMode::Rename,
             open_folder_after_extract: true,
@@ -156,6 +158,8 @@ impl Config {
 #[serde(default)]
 pub struct State {
     pub recent_archives: Vec<PathBuf>,
+    /// The folder browsed last, where the next start opens.
+    pub last_folder: Option<PathBuf>,
 }
 
 impl State {

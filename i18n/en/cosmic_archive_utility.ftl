@@ -223,3 +223,23 @@ backend-not-found = Not found
 # About
 repository = Repository
 support = Support
+
+# Browsing folders
+home = Home
+filesystem = Filesystem
+desktop = Desktop
+documents = Documents
+downloads = Downloads
+music = Music
+pictures = Pictures
+videos = Videos
+loading-folder = Reading folder…
+folder-error = The folder could not be opened
+edit-location = Edit location
+go-to-location = Go to Location…
+location-not-found = “{$path}” was not found
+new-tab = New Tab
+show-hidden = Show Hidden Files
+add-to-archive = Add to Archive…
+open-as-archive = Open as Archive
+open-in-new-tab = Open in New Tab

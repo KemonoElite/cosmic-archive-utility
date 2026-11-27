@@ -906,6 +906,7 @@ dependencies = [
  "dirs",
  "i18n-embed",
  "i18n-embed-fl",
+ "jiff 0.2.46",
  "libcosmic",
  "log",
  "mime_guess",

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! One open archive: its listing, the folder being browsed and the selection.
+//! One tab: a folder on disk or an open archive, the folder being browsed and the selection.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cosmic::iced::keyboard::Modifiers;
@@ -17,6 +17,7 @@ use cosmic::{Element, cosmic_theme, theme};
 
 use crate::app::Action;
 use crate::archive::{ArchiveTree, Listing, file_name, join, parent};
+use crate::folder::{self, FsEntry};
 use crate::sevenzip;
 use crate::{fl, format_size, menu, mime_icon};
 
@@ -38,6 +39,15 @@ pub enum Heading {
     Modified,
 }
 
+/// What a tab shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    /// A folder on disk, see [`Tab::dir`].
+    Folder,
+    /// The inside of an archive, see [`Tab::path`] and [`Tab::cwd`].
+    Archive,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Status {
     Loading,
@@ -50,16 +60,20 @@ pub enum Status {
 #[derive(Clone, Debug)]
 pub struct Item {
     pub name: String,
-    /// Normalized path inside the archive.
+    /// Normalized path inside the archive, or the file name in a folder.
     pub path: String,
+    /// Location on disk when browsing a folder.
+    pub fs_path: Option<PathBuf>,
+    /// A file on disk that opens as an archive.
+    pub is_archive: bool,
     pub is_dir: bool,
     pub size: u64,
     pub packed_size: Option<u64>,
     pub modified: Option<String>,
     /// Index into the listing's entries, if the archive stores this item.
     pub entry: Option<usize>,
-    /// Number of direct children of a folder.
-    pub children: usize,
+    /// Number of direct children of a folder inside an archive.
+    pub children: Option<usize>,
     pub encrypted: bool,
     pub icon: icon::Handle,
     pub selected: bool,
@@ -73,7 +87,10 @@ pub enum Message {
     Hover(usize),
     Unhover(usize),
     ContextAction(Action),
+    EditLocation(Option<String>),
+    EditLocationSubmit,
     GoTo(String),
+    GoToFolder(PathBuf),
     GoUp,
     ItemDown,
     ItemUp,
@@ -95,12 +112,25 @@ pub enum Command {
     Action(Action),
     /// Extract this item to a private folder and open it.
     OpenEntry(String),
+    /// Open a file on disk with its default application.
+    OpenFile(PathBuf),
+    /// Open a file on disk as an archive in a new tab.
+    OpenArchiveTab(PathBuf),
+    /// Go to a typed location: a folder, an archive, or a folder inside an archive.
+    Navigate(PathBuf),
+    /// Load the archive or list the folder again.
     Reload,
+    /// Focus the location bar and select its text.
+    FocusLocation,
     ScrollTo(f32),
     Surface(cosmic::surface::Action<Message>),
 }
 
 pub struct Tab {
+    pub mode: Mode,
+    /// The folder shown in folder mode.
+    pub dir: PathBuf,
+    /// The archive shown in archive mode.
     pub path: PathBuf,
     pub title: String,
     pub password: Option<String>,
@@ -108,10 +138,16 @@ pub struct Tab {
     pub listing: Option<Arc<Listing>>,
     pub tree: Arc<ArchiveTree>,
     pub cwd: String,
+    pub fs_entries: Vec<FsEntry>,
     pub items: Vec<Item>,
     pub sort: (Heading, bool),
     pub folders_first: bool,
     pub single_click: bool,
+    pub show_hidden: bool,
+    /// Text of the location bar while it is being edited.
+    pub location_input: Option<String>,
+    /// Item to select once the folder has been listed, such as the archive we left.
+    pub select_after_load: Option<PathBuf>,
     /// Recursive filter on item names; empty when not searching.
     pub search: String,
     pub password_input: String,
@@ -120,6 +156,7 @@ pub struct Tab {
     pub temp_dir: Option<Arc<tempfile::TempDir>>,
     pub scrollable_id: widget::Id,
     pub password_id: widget::Id,
+    pub location_id: widget::Id,
     list_id: widget::Id,
     view_id: widget::Id,
     anchor: Option<usize>,
@@ -128,29 +165,32 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(path: PathBuf, folders_first: bool, single_click: bool) -> Self {
-        let title = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
+    fn empty(folders_first: bool, single_click: bool, show_hidden: bool) -> Self {
         Self {
-            path,
-            title,
+            mode: Mode::Folder,
+            dir: PathBuf::from("/"),
+            path: PathBuf::new(),
+            title: String::new(),
             password: None,
             status: Status::Loading,
             listing: None,
             tree: Arc::default(),
             cwd: String::new(),
+            fs_entries: Vec::new(),
             items: Vec::new(),
             sort: (Heading::Name, true),
             folders_first,
             single_click,
+            show_hidden,
+            location_input: None,
+            select_after_load: None,
             search: String::new(),
             password_input: String::new(),
             password_hidden: true,
             temp_dir: None,
             scrollable_id: widget::Id::unique(),
             password_id: widget::Id::unique(),
+            location_id: widget::Id::unique(),
             list_id: widget::Id::unique(),
             view_id: widget::Id::unique(),
             anchor: None,
@@ -159,12 +199,131 @@ impl Tab {
         }
     }
 
+    /// A tab browsing the folder `dir`. It shows nothing until [`Tab::set_folder_entries`].
+    pub fn new_folder(
+        dir: PathBuf,
+        folders_first: bool,
+        single_click: bool,
+        show_hidden: bool,
+    ) -> Self {
+        let mut tab = Self::empty(folders_first, single_click, show_hidden);
+        tab.set_folder(dir);
+        tab
+    }
+
+    /// A tab showing the archive at `path`. It shows nothing until [`Tab::set_listing`].
+    pub fn new_archive(
+        path: PathBuf,
+        folders_first: bool,
+        single_click: bool,
+        show_hidden: bool,
+    ) -> Self {
+        let mut tab = Self::empty(folders_first, single_click, show_hidden);
+        tab.set_archive(path);
+        tab
+    }
+
+    fn reset_view(&mut self) {
+        self.status = Status::Loading;
+        self.search.clear();
+        self.items.clear();
+        self.anchor = None;
+        self.hovered = None;
+        self.location_input = None;
+    }
+
+    /// Switches to browsing the folder `dir`; the app then lists it.
+    pub fn set_folder(&mut self, dir: PathBuf) {
+        self.title = folder_title(&dir);
+        self.mode = Mode::Folder;
+        self.dir = dir;
+        self.fs_entries.clear();
+        self.reset_view();
+    }
+
+    /// Switches to the archive at `path`; the app then lists it.
+    pub fn set_archive(&mut self, path: PathBuf) {
+        if self.path != path {
+            self.password = None;
+            self.password_input.clear();
+            self.temp_dir = None;
+            self.cwd.clear();
+        }
+        self.title = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        self.mode = Mode::Archive;
+        self.path = path;
+        self.listing = None;
+        self.tree = Arc::default();
+        self.reset_view();
+    }
+
+    pub fn set_folder_entries(&mut self, result: Result<Vec<FsEntry>, String>) {
+        match result {
+            Ok(entries) => {
+                self.fs_entries = entries;
+                self.status = Status::Ready;
+                self.rebuild_items();
+                if let Some(select) = self.select_after_load.take()
+                    && let Some(index) = self
+                        .items
+                        .iter()
+                        .position(|i| i.fs_path.as_deref() == Some(select.as_path()))
+                {
+                    self.select_only(index);
+                }
+            }
+            Err(err) => self.status = Status::Error(err),
+        }
+    }
+
+    pub fn is_archive(&self) -> bool {
+        self.mode == Mode::Archive
+    }
+
     pub fn is_ready(&self) -> bool {
-        self.status == Status::Ready && self.listing.is_some()
+        self.status == Status::Ready && (self.mode == Mode::Folder || self.listing.is_some())
     }
 
     pub fn is_writable(&self) -> bool {
-        self.is_ready() && self.listing.as_ref().is_some_and(|l| l.is_writable())
+        self.is_archive()
+            && self.is_ready()
+            && self.listing.as_ref().is_some_and(|l| l.is_writable())
+    }
+
+    /// Selected files and folders on disk, in folder mode.
+    pub fn selected_fs_paths(&self) -> Vec<PathBuf> {
+        self.selected().filter_map(|i| i.fs_path.clone()).collect()
+    }
+
+    /// Selected archives on disk, in folder mode.
+    pub fn selected_archives(&self) -> Vec<PathBuf> {
+        self.selected()
+            .filter(|i| i.is_archive)
+            .filter_map(|i| i.fs_path.clone())
+            .collect()
+    }
+
+    /// The folder on disk that holds what this tab shows.
+    pub fn containing_dir(&self) -> PathBuf {
+        match self.mode {
+            Mode::Folder => self.dir.clone(),
+            Mode::Archive => self
+                .path
+                .parent()
+                .map_or_else(|| PathBuf::from("/"), Path::to_path_buf),
+        }
+    }
+
+    /// The full location as typed in the location bar.
+    pub fn location_text(&self) -> String {
+        match self.mode {
+            Mode::Folder => self.dir.display().to_string(),
+            Mode::Archive if self.cwd.is_empty() => self.path.display().to_string(),
+            Mode::Archive => format!("{}/{}", self.path.display(), self.cwd),
+        }
     }
 
     pub fn set_listing(&mut self, result: Result<Arc<Listing>, sevenzip::Error>) {
@@ -279,11 +438,39 @@ impl Tab {
         }
     }
 
-    pub fn set_options(&mut self, folders_first: bool, single_click: bool) {
+    pub fn set_options(&mut self, folders_first: bool, single_click: bool, show_hidden: bool) {
         self.single_click = single_click;
-        if self.folders_first != folders_first {
+        if self.show_hidden != show_hidden {
+            self.show_hidden = show_hidden;
+            self.rebuild_items();
+        } else if self.folders_first != folders_first {
             self.folders_first = folders_first;
             self.sort_items();
+        }
+        self.folders_first = folders_first;
+    }
+
+    fn fs_item(entry: &FsEntry) -> Item {
+        let is_archive = !entry.is_dir && folder::is_archive_name(&entry.name);
+        let icon = if entry.is_dir {
+            mime_icon::folder_icon(ICON_SIZE)
+        } else {
+            mime_icon::mime_icon(mime_icon::mime_for_name(&entry.name), ICON_SIZE)
+        };
+        Item {
+            name: entry.name.clone(),
+            path: entry.name.clone(),
+            fs_path: Some(entry.path.clone()),
+            is_archive,
+            is_dir: entry.is_dir,
+            size: entry.size,
+            packed_size: None,
+            modified: entry.modified.clone(),
+            entry: None,
+            children: None,
+            encrypted: false,
+            icon,
+            selected: false,
         }
     }
 
@@ -294,12 +481,14 @@ impl Tab {
         Item {
             name: file_name(path).to_string(),
             path: path.to_string(),
+            fs_path: None,
+            is_archive: false,
             is_dir: true,
             size: node.map_or(0, |n| n.size),
             packed_size: None,
             modified: listing_entry.and_then(|e| e.modified.clone()),
             entry,
-            children: self.tree.child_count(path),
+            children: Some(self.tree.child_count(path)),
             encrypted: false,
             icon: mime_icon::folder_icon(ICON_SIZE),
             selected: false,
@@ -313,12 +502,14 @@ impl Tab {
         Some(Item {
             name,
             path: entry.path.clone(),
+            fs_path: None,
+            is_archive: false,
             is_dir: false,
             size: entry.size,
             packed_size: entry.packed_size,
             modified: entry.modified.clone(),
             entry: Some(index),
-            children: 0,
+            children: None,
             encrypted: entry.encrypted,
             icon,
             selected: false,
@@ -330,7 +521,16 @@ impl Tab {
         let selected: HashSet<String> = self.selected().map(|i| i.path.clone()).collect();
         let mut items = Vec::new();
 
-        if let Some(listing) = self.listing.clone() {
+        if self.mode == Mode::Folder {
+            let term = self.search.to_lowercase();
+            items.extend(
+                self.fs_entries
+                    .iter()
+                    .filter(|e| self.show_hidden || !e.hidden)
+                    .filter(|e| term.is_empty() || e.name.to_lowercase().contains(&term))
+                    .map(Self::fs_item),
+            );
+        } else if let Some(listing) = self.listing.clone() {
             if self.search.is_empty() {
                 if let Some(node) = self.tree.get(&self.cwd) {
                     for name in &node.subdirs {
@@ -406,6 +606,17 @@ impl Tab {
         let Some(item) = self.items.get(index) else {
             return Vec::new();
         };
+        if let Some(fs_path) = item.fs_path.clone() {
+            return if item.is_dir {
+                self.set_folder(fs_path);
+                vec![Command::Reload, Command::ScrollTo(0.0)]
+            } else if item.is_archive {
+                self.set_archive(fs_path);
+                vec![Command::Reload, Command::ScrollTo(0.0)]
+            } else {
+                vec![Command::OpenFile(fs_path)]
+            };
+        }
         if item.is_dir {
             let path = item.path.clone();
             self.change_dir(path);
@@ -514,9 +725,46 @@ impl Tab {
                 self.change_dir(path);
                 commands.push(Command::ScrollTo(0.0));
             }
+            Message::EditLocation(input) => {
+                if self.location_input.is_none() && input.is_some() {
+                    commands.push(Command::FocusLocation);
+                }
+                self.location_input = input;
+            }
+            Message::EditLocationSubmit => {
+                if let Some(input) = self.location_input.take() {
+                    let input = input.trim();
+                    if !input.is_empty() {
+                        let path = match input.strip_prefix('~') {
+                            Some(rest) => dirs::home_dir()
+                                .unwrap_or_default()
+                                .join(rest.trim_start_matches('/')),
+                            None => PathBuf::from(input),
+                        };
+                        commands.push(Command::Navigate(path));
+                    }
+                }
+            }
+            Message::GoToFolder(dir) => {
+                self.set_folder(dir);
+                commands.push(Command::Reload);
+                commands.push(Command::ScrollTo(0.0));
+            }
             Message::GoUp => {
                 if !self.search.is_empty() {
                     self.set_search(String::new());
+                } else if self.mode == Mode::Folder {
+                    if let Some(parent) = self.dir.parent().map(Path::to_path_buf) {
+                        self.select_after_load = Some(self.dir.clone());
+                        self.set_folder(parent);
+                        commands.push(Command::Reload);
+                    }
+                } else if self.cwd.is_empty() {
+                    // Leave the archive for the folder it is in, like 7-Zip
+                    let archive = self.path.clone();
+                    self.select_after_load = Some(archive);
+                    self.set_folder(self.containing_dir());
+                    commands.push(Command::Reload);
                 } else if !self.cwd.is_empty() {
                     let previous = self.cwd.clone();
                     self.change_dir(parent(&previous).to_string());
@@ -540,8 +788,19 @@ impl Tab {
                     commands.extend(self.activate(index));
                 } else {
                     for index in selected {
-                        if !self.items[index].is_dir {
-                            commands.push(Command::OpenEntry(self.items[index].path.clone()));
+                        let item = &self.items[index];
+                        match &item.fs_path {
+                            Some(path) if item.is_archive => {
+                                commands.push(Command::OpenArchiveTab(path.clone()));
+                            }
+                            Some(path) if !item.is_dir => {
+                                commands.push(Command::OpenFile(path.clone()));
+                            }
+                            Some(_) => {}
+                            None if !item.is_dir => {
+                                commands.push(Command::OpenEntry(item.path.clone()));
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -587,11 +846,58 @@ impl Tab {
 
     /// Title shown for the current location.
     pub fn location_title(&self) -> String {
-        if self.cwd.is_empty() {
+        if self.mode == Mode::Folder || self.cwd.is_empty() {
             self.title.clone()
         } else {
             format!("{} — {}", file_name(&self.cwd), self.title)
         }
+    }
+
+    /// Breadcrumbs: the folders on disk, then the archive and the folders inside it.
+    fn crumbs(&self) -> Vec<(String, Message)> {
+        const MAX_FOLDER_CRUMBS: usize = 4;
+        let mut crumbs = Vec::new();
+        let dir = self.containing_dir();
+        let home = dirs::home_dir();
+        let mut folders: Vec<(String, PathBuf)> = Vec::new();
+        for ancestor in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            if home.as_deref() == Some(ancestor) {
+                folders.clear();
+                folders.push((fl!("home"), ancestor.to_path_buf()));
+            } else if ancestor.parent().is_none() {
+                folders.push((fl!("filesystem"), ancestor.to_path_buf()));
+            } else {
+                let name = ancestor.file_name().unwrap_or_default().to_string_lossy();
+                folders.push((name.into_owned(), ancestor.to_path_buf()));
+            }
+        }
+        // In an archive, show fewer folders so the archive's own path has room
+        let max = if self.is_archive() {
+            2
+        } else {
+            MAX_FOLDER_CRUMBS
+        };
+        if folders.len() > max {
+            let cut = folders.len() - max;
+            let before = folders[cut - 1].1.clone();
+            folders.drain(..cut);
+            crumbs.push(("…".to_string(), Message::GoToFolder(before)));
+        }
+        crumbs.extend(
+            folders
+                .into_iter()
+                .map(|(label, path)| (label, Message::GoToFolder(path))),
+        );
+
+        if self.is_archive() {
+            crumbs.push((self.title.clone(), Message::GoTo(String::new())));
+            let mut path = String::new();
+            for part in self.cwd.split('/').filter(|p| !p.is_empty()) {
+                path = join(&path, part);
+                crumbs.push((part.to_string(), Message::GoTo(path.clone())));
+            }
+        }
+        crumbs
     }
 
     fn location_view(&self) -> Element<'_, Message> {
@@ -599,14 +905,15 @@ impl Tab {
             space_xxs, space_s, ..
         } = theme::spacing();
 
-        let mut row = widget::row::with_capacity(8)
+        let mut row = widget::row::with_capacity(16)
             .align_y(Alignment::Center)
             .spacing(space_xxs)
             .padding([space_xxs, space_s]);
 
+        let can_go_up = !self.search.is_empty() || self.is_archive() || self.dir.parent().is_some();
         let mut up =
             widget::button::icon(icon::from_name("go-up-symbolic").size(16)).padding(space_xxs);
-        if !self.cwd.is_empty() || !self.search.is_empty() {
+        if can_go_up {
             up = up.on_press(Message::GoUp);
         }
         row = row.push(widget::tooltip(
@@ -615,15 +922,26 @@ impl Tab {
             widget::tooltip::Position::Bottom,
         ));
 
+        if let Some(input) = &self.location_input {
+            row = row.push(
+                widget::text_input("", input.as_str())
+                    .id(self.location_id.clone())
+                    .on_input(|input| Message::EditLocation(Some(input)))
+                    .on_submit(|_| Message::EditLocationSubmit)
+                    .width(Length::Fill),
+            );
+            row = row.push(
+                widget::button::icon(icon::from_name("window-close-symbolic").size(16))
+                    .padding(space_xxs)
+                    .on_press(Message::EditLocation(None)),
+            );
+            return row.into();
+        }
+
         if self.search.is_empty() {
-            let mut crumbs: Vec<(String, String)> = vec![(self.title.clone(), String::new())];
-            let mut path = String::new();
-            for part in self.cwd.split('/').filter(|p| !p.is_empty()) {
-                path = join(&path, part);
-                crumbs.push((part.to_string(), path.clone()));
-            }
+            let crumbs = self.crumbs();
             let count = crumbs.len();
-            for (i, (label, path)) in crumbs.into_iter().enumerate() {
+            for (i, (label, message)) in crumbs.into_iter().enumerate() {
                 if i > 0 {
                     row = row.push(icon::from_name("go-next-symbolic").size(16).icon());
                 }
@@ -633,7 +951,7 @@ impl Tab {
                     row = row.push(
                         widget::button::text(label)
                             .padding([0, space_xxs])
-                            .on_press(Message::GoTo(path)),
+                            .on_press(message),
                     );
                 }
             }
@@ -643,7 +961,8 @@ impl Tab {
 
         row = row.push(widget::space::horizontal());
 
-        if let Some(listing) = &self.listing
+        if self.is_archive()
+            && let Some(listing) = &self.listing
             && !listing.is_writable()
         {
             row = row.push(widget::tooltip(
@@ -660,6 +979,14 @@ impl Tab {
                 widget::tooltip::Position::Bottom,
             ));
         }
+
+        row = row.push(widget::tooltip(
+            widget::button::icon(icon::from_name("edit-symbolic").size(16))
+                .padding(space_xxs)
+                .on_press(Message::EditLocation(Some(self.location_text()))),
+            widget::text::body(fl!("edit-location")),
+            widget::tooltip::Position::Bottom,
+        ));
 
         row.into()
     }
@@ -710,11 +1037,13 @@ impl Tab {
             Heading::Size,
         ));
         if !condensed {
-            row = row.push(heading_item(
-                fl!("packed"),
-                Length::Fixed(PACKED_WIDTH),
-                Heading::Packed,
-            ));
+            if self.is_archive() {
+                row = row.push(heading_item(
+                    fl!("packed"),
+                    Length::Fixed(PACKED_WIDTH),
+                    Heading::Packed,
+                ));
+            }
             row = row.push(heading_item(
                 fl!("modified"),
                 Length::Fixed(MODIFIED_WIDTH),
@@ -729,7 +1058,9 @@ impl Tab {
         let row_height = f32::from(ICON_SIZE + 2 * space_xxs);
 
         let size_text = if item.is_dir {
-            fl!("items", items = item.children)
+            item.children
+                .map(|items| fl!("items", items = items))
+                .unwrap_or_default()
         } else {
             format_size(item.size)
         };
@@ -749,7 +1080,7 @@ impl Tab {
             );
         }
         name_column = name_column.push(name_row);
-        if !self.search.is_empty() {
+        if !self.search.is_empty() && self.is_archive() {
             let location = parent(&item.path);
             name_column = name_column.push(widget::text::caption(if location.is_empty() {
                 self.title.clone()
@@ -772,7 +1103,9 @@ impl Tab {
         row = row.push(name_column);
         row = row.push(widget::text::body(size_text).width(Length::Fixed(SIZE_WIDTH)));
         if !condensed {
-            row = row.push(widget::text::body(packed_text).width(Length::Fixed(PACKED_WIDTH)));
+            if self.is_archive() {
+                row = row.push(widget::text::body(packed_text).width(Length::Fixed(PACKED_WIDTH)));
+            }
             row = row.push(widget::text::body(modified_text).width(Length::Fixed(MODIFIED_WIDTH)));
         }
 
@@ -865,11 +1198,20 @@ impl Tab {
 
         let content: Element<_> = match &self.status {
             Status::Loading | Status::Ready => widget::column::with_children([
-                icon::from_name("package-x-generic-symbolic")
-                    .size(64)
-                    .icon()
-                    .into(),
-                widget::text::body(fl!("loading-archive")).into(),
+                icon::from_name(if self.is_archive() {
+                    "package-x-generic-symbolic"
+                } else {
+                    "folder-symbolic"
+                })
+                .size(64)
+                .icon()
+                .into(),
+                widget::text::body(if self.is_archive() {
+                    fl!("loading-archive")
+                } else {
+                    fl!("loading-folder")
+                })
+                .into(),
             ])
             .align_x(Alignment::Center)
             .spacing(space_xxs)
@@ -914,7 +1256,12 @@ impl Tab {
                     .size(64)
                     .icon()
                     .into(),
-                widget::text::title3(fl!("archive-error")).into(),
+                widget::text::title3(if self.is_archive() {
+                    fl!("archive-error")
+                } else {
+                    fl!("folder-error")
+                })
+                .into(),
                 widget::text::body(error.clone()).into(),
                 widget::button::standard(fl!("try-again"))
                     .on_press(Message::Retry)
@@ -931,7 +1278,8 @@ impl Tab {
 
     pub fn view<'a>(&'a self, key_binds: &'a HashMap<KeyBind, Action>) -> Element<'a, Message> {
         if !self.is_ready() {
-            return self.status_view();
+            return widget::column::with_children([self.location_view(), self.status_view()])
+                .into();
         }
 
         let content: Element<'a, Message> = if self.items.is_empty() {
@@ -960,6 +1308,16 @@ impl Tab {
             .on_surface_action(Message::Surface);
 
         widget::column::with_children([self.location_view(), context_menu.into()]).into()
+    }
+}
+
+/// Tab title for a folder: its name, or Home and Filesystem for those.
+fn folder_title(dir: &Path) -> String {
+    if dirs::home_dir().as_deref() == Some(dir) {
+        fl!("home")
+    } else {
+        dir.file_name()
+            .map_or_else(|| fl!("filesystem"), |n| n.to_string_lossy().into_owned())
     }
 }
 

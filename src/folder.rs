@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Browsing folders on disk, so archives can be found and opened in place.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// A file or folder on disk.
+#[derive(Clone, Debug)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<String>,
+    pub hidden: bool,
+}
+
+/// Formats a file time in the local time zone, like 7-Zip lists them.
+pub fn format_time(time: SystemTime) -> Option<String> {
+    let timestamp = jiff::Timestamp::try_from(time).ok()?;
+    let zoned = timestamp.to_zoned(jiff::tz::TimeZone::system());
+    Some(zoned.strftime("%Y-%m-%d %H:%M:%S").to_string())
+}
+
+/// Lists a folder. Symbolic links are followed, so a link to a folder browses like one.
+pub fn scan(dir: &Path) -> Result<Vec<FsEntry>, String> {
+    let read_dir = fs::read_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let metadata = fs::metadata(&path).or_else(|_| entry.metadata());
+        let (is_dir, size, modified) = match &metadata {
+            Ok(m) => (
+                m.is_dir(),
+                if m.is_dir() { 0 } else { m.len() },
+                m.modified().ok().and_then(format_time),
+            ),
+            Err(_) => (false, 0, None),
+        };
+        entries.push(FsEntry {
+            hidden: name.starts_with('.'),
+            name,
+            path,
+            is_dir,
+            size,
+            modified,
+        });
+    }
+    Ok(entries)
+}
+
+/// Extensions opened in the browser rather than handed to another application.
+const ARCHIVE_SUFFIXES: &[&str] = &[
+    ".7z",
+    ".zip",
+    ".rar",
+    ".tar",
+    ".tgz",
+    ".tbz",
+    ".tbz2",
+    ".txz",
+    ".tzst",
+    ".tlz",
+    ".taz",
+    ".gz",
+    ".xz",
+    ".bz2",
+    ".zst",
+    ".lzma",
+    ".lz",
+    ".lz4",
+    ".z",
+    ".iso",
+    ".wim",
+    ".swm",
+    ".esd",
+    ".cab",
+    ".arj",
+    ".cpio",
+    ".rpm",
+    ".deb",
+    ".jar",
+    ".war",
+    ".ear",
+    ".apk",
+    ".xpi",
+    ".dmg",
+    ".lzh",
+    ".lha",
+    ".vhd",
+    ".vhdx",
+    ".vmdk",
+    ".qcow2",
+    ".msi",
+    ".chm",
+    ".cbz",
+    ".cbr",
+    ".cb7",
+    ".nupkg",
+    ".whl",
+    ".squashfs",
+    ".udf",
+    ".xar",
+    ".pkg",
+    ".ar",
+    ".a",
+    ".nsis",
+];
+
+/// Whether a file name looks like something 7-Zip opens.
+pub fn is_archive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    // Split volumes: name.7z.001, name.zip.001, name.001
+    if let Some((_, ext)) = lower.rsplit_once('.')
+        && ext.len() == 3
+        && ext.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    ARCHIVE_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Compressed tarballs are listed and extracted through a pipe.
+pub fn is_tarball_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".tar.gz",
+        ".tgz",
+        ".tar.xz",
+        ".txz",
+        ".tar.bz2",
+        ".tbz2",
+        ".tbz",
+        ".tar.zst",
+        ".tzst",
+        ".tar.lzma",
+        ".tlz",
+        ".tar.z",
+        ".taz",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+/// Splits a typed location into an archive and the folder inside it.
+///
+/// `/home/me/a.zip/docs/x` becomes (`/home/me/a.zip`, `docs/x`). A plain folder or file
+/// returns itself with an empty inner path. `None` when nothing on the path exists.
+pub fn resolve(path: &Path) -> Option<(PathBuf, String)> {
+    if path.exists() {
+        return Some((path.to_path_buf(), String::new()));
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.is_file() {
+            let inner = path
+                .strip_prefix(ancestor)
+                .ok()?
+                .to_string_lossy()
+                .trim_matches('/')
+                .to_string();
+            return Some((ancestor.to_path_buf(), inner));
+        }
+        if ancestor.exists() {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_names() {
+        assert!(is_archive_name("photos.tar.gz"));
+        assert!(is_archive_name("Backup.7Z"));
+        assert!(is_archive_name("disk.7z.001"));
+        assert!(!is_archive_name("notes.txt"));
+        assert!(is_tarball_name("a.tar.xz"));
+        assert!(!is_tarball_name("a.xz"));
+    }
+
+    #[test]
+    fn resolves_paths_inside_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("a.zip");
+        fs::write(&archive, "x").unwrap();
+        assert_eq!(
+            resolve(&archive.join("docs/sub")),
+            Some((archive.clone(), "docs/sub".to_string()))
+        );
+        assert_eq!(
+            resolve(dir.path()),
+            Some((dir.path().to_path_buf(), String::new()))
+        );
+        assert_eq!(resolve(&dir.path().join("missing/x")), None);
+    }
+
+    #[test]
+    fn scans_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join(".hidden"), "abc").unwrap();
+        let mut entries = scan(dir.path()).unwrap();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].hidden && entries[0].size == 3);
+        assert!(entries[1].is_dir);
+        assert!(entries[1].modified.is_some());
+    }
+}

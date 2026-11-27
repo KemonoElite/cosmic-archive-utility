@@ -13,6 +13,7 @@ pub mod app;
 pub mod archive;
 pub mod config;
 mod dnd;
+pub mod folder;
 mod key_bind;
 mod localize;
 mod menu;
@@ -43,7 +44,7 @@ pub fn format_size(size: u64) -> String {
 
 fn usage() {
     println!(
-        "Usage: cosmic-archive-utility [ARCHIVE...]
+        "Usage: cosmic-archive-utility [ARCHIVE|FOLDER...]
        cosmic-archive-utility --compress FILE...
        cosmic-archive-utility --extract-here ARCHIVE...
 
