@@ -20,6 +20,14 @@ context drawers, dialogs, toasts and a progress footer.
   selected. The path bar runs from Home through the archive (`Home › Downloads › demo.7z ›
   Photos`), a Places sidebar jumps to your usual folders, and Ctrl+L lets you type a
   location, even one inside an archive such as `~/Downloads/demo.7z/Photos`.
+- **Archives inside archives**: double-click an archive stored in an archive (or use "Open
+  as Archive") and it opens in the same tab, with its own password page if it is locked.
+  Split sets (`name.part1.rar`, `name.r00`, `name.7z.001`, `name.z01`) are recognised, so
+  clicking any volume opens the whole set. The path bar shows the full chain
+  (`Downloads › outer.rar › Season 1 › inner.part1.rar`) and Up goes back out. 7-Zip can
+  only read an archive from a file, so only the inner archive's volumes are copied to a
+  private temporary folder, never the whole outer archive, and the copy is deleted when you
+  leave it. Inner archives are read-only; extracting from them works as usual.
 - **Work on files in a folder**: select files and folders and press **Add** to put them in a
   new archive; select archives to **Extract**, **Extract Here** or **Test** them. Other files
   open with their default application, or with "Open as Archive".
@@ -203,6 +211,7 @@ The layout follows COSMIC Files, so its conventions carry over.
 
 ## Limitations
 
+- RAR archives need a 7-Zip built with RAR support (`rarSupport = true` in the NixOS module).
 - Formats other than 7z, zip, tar and wim are read-only (a 7-Zip limitation). Compressed
   tarballs and split volumes are read-only too.
 - Dragging items out of the archive into a file manager is not implemented yet.

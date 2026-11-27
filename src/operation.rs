@@ -7,6 +7,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use cosmic::widget::segmented_button::Entity;
+
 use crate::archive::{ArchiveFormat, CompressionLevel, archive_stem, unique_path};
 use crate::config::{ExtractLayout, OverwriteMode};
 use crate::fl;
@@ -30,14 +32,18 @@ pub enum Operation {
         layout: ExtractLayout,
         overwrite: OverwriteMode,
     },
-    /// Extracts one file to a private folder so it can be opened.
+    /// Extracts files to a private folder so one of them can be opened: with its
+    /// default application, or as an archive inside the archive (with all its volumes).
     Open {
         archive: PathBuf,
         password: Option<String>,
         tarball: bool,
-        entry: String,
+        /// Raw 7-Zip paths to extract.
+        entries: Vec<String>,
+        /// Normalized path of the file to open once extracted.
         path: String,
         temp_root: PathBuf,
+        target: OpenTarget,
     },
     Create {
         output: PathBuf,
@@ -68,6 +74,15 @@ pub enum Operation {
         archive: PathBuf,
         password: Option<String>,
     },
+}
+
+/// Where a file extracted by [`Operation::Open`] is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenTarget {
+    /// With the file's default application.
+    DefaultApp,
+    /// As a nested archive, in this tab.
+    Tab(Entity),
 }
 
 /// What a finished operation produced.
@@ -189,14 +204,15 @@ impl Operation {
                 archive,
                 password,
                 tarball,
-                entry,
+                entries,
                 path,
                 temp_root,
+                target: _,
             } => {
                 tokio::fs::create_dir_all(&temp_root).await?;
                 let (producer, main, progress) =
                     extract_invocations(&archive, password.as_deref(), tarball, &temp_root);
-                let main = main.arg(entry);
+                let (main, _list) = main.paths(&entries)?;
                 sevenzip::run(
                     &bin,
                     producer,

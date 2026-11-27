@@ -48,6 +48,21 @@ pub enum Mode {
     Archive,
 }
 
+/// An archive the user went into an inner archive from, kept so Up returns to it
+/// without reading it again.
+pub struct Layer {
+    pub path: PathBuf,
+    pub title: String,
+    pub cwd: String,
+    pub password: Option<String>,
+    pub listing: Option<Arc<Listing>>,
+    pub tree: Arc<ArchiveTree>,
+    /// Normalized path of the inner archive inside this one.
+    pub entered: String,
+    /// Private folder the inner archive's volumes were extracted to.
+    pub child_dir: PathBuf,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Status {
     Loading,
@@ -91,6 +106,8 @@ pub enum Message {
     EditLocationSubmit,
     GoTo(String),
     GoToFolder(PathBuf),
+    /// Go back out to an outer archive, at the given depth and folder.
+    GoToLayer(usize, String),
     GoUp,
     ItemDown,
     ItemUp,
@@ -112,6 +129,8 @@ pub enum Command {
     Action(Action),
     /// Extract this item to a private folder and open it.
     OpenEntry(String),
+    /// Open an archive stored inside this archive, in this tab.
+    OpenNested(String),
     /// Open a file on disk with its default application.
     OpenFile(PathBuf),
     /// Open a file on disk as an archive in a new tab.
@@ -130,8 +149,10 @@ pub struct Tab {
     pub mode: Mode,
     /// The folder shown in folder mode.
     pub dir: PathBuf,
-    /// The archive shown in archive mode.
+    /// The archive shown in archive mode. For an inner archive, its private copy.
     pub path: PathBuf,
+    /// Outer archives, outermost first, when browsing an archive inside an archive.
+    pub parents: Vec<Layer>,
     pub title: String,
     pub password: Option<String>,
     pub status: Status,
@@ -170,6 +191,7 @@ impl Tab {
             mode: Mode::Folder,
             dir: PathBuf::from("/"),
             path: PathBuf::new(),
+            parents: Vec::new(),
             title: String::new(),
             password: None,
             status: Status::Loading,
@@ -234,6 +256,7 @@ impl Tab {
 
     /// Switches to browsing the folder `dir`; the app then lists it.
     pub fn set_folder(&mut self, dir: PathBuf) {
+        self.parents.clear();
         self.title = folder_title(&dir);
         self.mode = Mode::Folder;
         self.dir = dir;
@@ -243,7 +266,8 @@ impl Tab {
 
     /// Switches to the archive at `path`; the app then lists it.
     pub fn set_archive(&mut self, path: PathBuf) {
-        if self.path != path {
+        if self.path != path || !self.parents.is_empty() {
+            self.parents.clear();
             self.password = None;
             self.password_input.clear();
             self.temp_dir = None;
@@ -283,12 +307,63 @@ impl Tab {
         self.mode == Mode::Archive
     }
 
+    /// Whether this is an archive inside another archive.
+    pub fn is_nested(&self) -> bool {
+        !self.parents.is_empty()
+    }
+
+    /// Goes into the inner archive at `file`, extracted from the item `entered` into the
+    /// private folder `child_dir`. The app then lists it.
+    pub fn enter_nested(&mut self, file: PathBuf, entered: String, child_dir: PathBuf) {
+        let title = file_name(&entered).to_string();
+        self.parents.push(Layer {
+            path: std::mem::replace(&mut self.path, file),
+            title: std::mem::replace(&mut self.title, title),
+            cwd: std::mem::take(&mut self.cwd),
+            password: self.password.take(),
+            listing: self.listing.take(),
+            tree: std::mem::take(&mut self.tree),
+            entered,
+            child_dir,
+        });
+        self.password_input.clear();
+        self.reset_view();
+    }
+
+    /// Goes back out to the outer archive, selecting the inner archive in it.
+    fn leave_nested(&mut self) -> bool {
+        let Some(layer) = self.parents.pop() else {
+            return false;
+        };
+        // The inner archive's copy is not needed any more
+        let _ = std::fs::remove_dir_all(&layer.child_dir);
+        self.path = layer.path;
+        self.title = layer.title;
+        self.cwd = layer.cwd;
+        self.password = layer.password;
+        self.listing = layer.listing;
+        self.tree = layer.tree;
+        self.reset_view();
+        self.status = if self.listing.is_some() {
+            Status::Ready
+        } else {
+            Status::Loading
+        };
+        self.rebuild_items();
+        if let Some(index) = self.items.iter().position(|i| i.path == layer.entered) {
+            self.select_only(index);
+        }
+        true
+    }
+
     pub fn is_ready(&self) -> bool {
         self.status == Status::Ready && (self.mode == Mode::Folder || self.listing.is_some())
     }
 
     pub fn is_writable(&self) -> bool {
+        // An inner archive is a private copy, changes to it would be lost
         self.is_archive()
+            && !self.is_nested()
             && self.is_ready()
             && self.listing.as_ref().is_some_and(|l| l.is_writable())
     }
@@ -311,7 +386,9 @@ impl Tab {
         match self.mode {
             Mode::Folder => self.dir.clone(),
             Mode::Archive => self
-                .path
+                .parents
+                .first()
+                .map_or(&self.path, |outer| &outer.path)
                 .parent()
                 .map_or_else(|| PathBuf::from("/"), Path::to_path_buf),
         }
@@ -321,8 +398,21 @@ impl Tab {
     pub fn location_text(&self) -> String {
         match self.mode {
             Mode::Folder => self.dir.display().to_string(),
-            Mode::Archive if self.cwd.is_empty() => self.path.display().to_string(),
-            Mode::Archive => format!("{}/{}", self.path.display(), self.cwd),
+            Mode::Archive => {
+                let mut text = match self.parents.first() {
+                    Some(outer) => outer.path.display().to_string(),
+                    None => self.path.display().to_string(),
+                };
+                for layer in &self.parents {
+                    text.push('/');
+                    text.push_str(&layer.entered);
+                }
+                if !self.cwd.is_empty() {
+                    text.push('/');
+                    text.push_str(&self.cwd);
+                }
+                text
+            }
         }
     }
 
@@ -621,6 +711,8 @@ impl Tab {
             let path = item.path.clone();
             self.change_dir(path);
             vec![Command::ScrollTo(0.0)]
+        } else if folder::is_archive_name(&item.name) {
+            vec![Command::OpenNested(item.path.clone())]
         } else {
             vec![Command::OpenEntry(item.path.clone())]
         }
@@ -745,6 +837,11 @@ impl Tab {
                     }
                 }
             }
+            Message::GoToLayer(depth, cwd) => {
+                while self.parents.len() > depth && self.leave_nested() {}
+                self.change_dir(cwd);
+                commands.push(Command::ScrollTo(0.0));
+            }
             Message::GoToFolder(dir) => {
                 self.set_folder(dir);
                 commands.push(Command::Reload);
@@ -759,6 +856,8 @@ impl Tab {
                         self.set_folder(parent);
                         commands.push(Command::Reload);
                     }
+                } else if self.cwd.is_empty() && self.is_nested() {
+                    self.leave_nested();
                 } else if self.cwd.is_empty() {
                     // Leave the archive for the folder it is in, like 7-Zip
                     let archive = self.path.clone();
@@ -872,10 +971,10 @@ impl Tab {
             }
         }
         // In an archive, show fewer folders so the archive's own path has room
-        let max = if self.is_archive() {
-            2
-        } else {
-            MAX_FOLDER_CRUMBS
+        let max = match (self.is_archive(), self.is_nested()) {
+            (_, true) => 1,
+            (true, false) => 2,
+            (false, false) => MAX_FOLDER_CRUMBS,
         };
         if folders.len() > max {
             let cut = folders.len() - max;
@@ -890,6 +989,18 @@ impl Tab {
         );
 
         if self.is_archive() {
+            // Outer archives and the folders the inner archive sits in
+            for (depth, layer) in self.parents.iter().enumerate() {
+                crumbs.push((
+                    layer.title.clone(),
+                    Message::GoToLayer(depth, String::new()),
+                ));
+                let mut path = String::new();
+                for part in parent(&layer.entered).split('/').filter(|p| !p.is_empty()) {
+                    path = join(&path, part);
+                    crumbs.push((part.to_string(), Message::GoToLayer(depth, path.clone())));
+                }
+            }
             crumbs.push((self.title.clone(), Message::GoTo(String::new())));
             let mut path = String::new();
             for part in self.cwd.split('/').filter(|p| !p.is_empty()) {
@@ -961,10 +1072,7 @@ impl Tab {
 
         row = row.push(widget::space::horizontal());
 
-        if self.is_archive()
-            && let Some(listing) = &self.listing
-            && !listing.is_writable()
-        {
+        if self.is_archive() && self.listing.is_some() && !self.is_writable() {
             row = row.push(widget::tooltip(
                 widget::row::with_children([
                     icon::from_name("changes-prevent-symbolic")
@@ -975,7 +1083,11 @@ impl Tab {
                 ])
                 .spacing(space_xxs)
                 .align_y(Alignment::Center),
-                widget::text::body(fl!("read-only-tooltip")),
+                widget::text::body(if self.is_nested() {
+                    fl!("read-only-nested")
+                } else {
+                    fl!("read-only-tooltip")
+                }),
                 widget::tooltip::Position::Bottom,
             ));
         }

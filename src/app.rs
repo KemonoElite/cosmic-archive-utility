@@ -18,12 +18,14 @@ use cosmic::widget::segmented_button::{self, Entity};
 use cosmic::widget::{self, icon, settings};
 use cosmic::{Application, ApplicationExt, Element, cosmic_theme, executor, theme};
 
-use crate::archive::{ArchiveFormat, CompressionLevel, OPEN_GLOBS, file_name, join, parent};
+use crate::archive::{
+    ArchiveFormat, CompressionLevel, OPEN_GLOBS, file_name, join, parent, volume_set,
+};
 use crate::config::{AppTheme, Config, ExtractLayout, OverwriteMode, State};
 use crate::dnd::DroppedFiles;
 use crate::folder::{self, FsEntry};
 use crate::key_bind::key_binds;
-use crate::operation::{Operation, Outcome};
+use crate::operation::{OpenTarget, Operation, Outcome};
 use crate::sevenzip::{self, Controller};
 use crate::tab::{self, Heading, Tab};
 use crate::{fl, format_size, menu};
@@ -701,9 +703,65 @@ impl App {
             archive: tab.path.clone(),
             password: tab.password.clone(),
             tarball: listing.is_tarball(),
-            entry: entry.raw_path.clone(),
+            entries: vec![entry.raw_path.clone()],
             path: path.to_string(),
             temp_root,
+            target: OpenTarget::DefaultApp,
+        };
+        self.operation_with_password(operation, needs_password)
+    }
+
+    /// Opens the archive at `path` inside the open archive, in the same tab.
+    ///
+    /// 7-Zip can only read an archive from a file, so the inner archive, with every
+    /// volume of a split set, is extracted to the tab's private folder first. The
+    /// outer archive itself is never extracted.
+    fn open_nested(&mut self, entity: Entity, path: &str) -> Task<Message> {
+        let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
+            return Task::none();
+        };
+        let temp_root = match tab.temp_root() {
+            Ok(root) => root.join(format!("nested-{}", tab.parents.len() + 1)),
+            Err(err) => return self.error_dialog(err.to_string()),
+        };
+        let Some(listing) = tab.listing.clone() else {
+            return Task::none();
+        };
+        let dir = parent(path);
+        let siblings: Vec<String> = tab
+            .tree
+            .get(dir)
+            .map(|node| {
+                node.files
+                    .iter()
+                    .map(|&i| file_name(&listing.entries[i].path).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let name = file_name(path).to_string();
+        let (open_name, members) =
+            volume_set(&siblings, &name).unwrap_or_else(|| (name.clone(), vec![name]));
+        let members: Vec<&crate::archive::Entry> = members
+            .iter()
+            .filter_map(|m| {
+                let member_path = join(dir, m);
+                listing.entries.iter().find(|e| e.path == member_path)
+            })
+            .collect();
+        if members.is_empty() {
+            return Task::none();
+        }
+        let needs_password = tab.password.is_none() && members.iter().any(|e| e.encrypted);
+        // Start from a clean folder, an earlier visit may have left other volumes
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let operation = Operation::Open {
+            archive: tab.path.clone(),
+            password: tab.password.clone(),
+            tarball: listing.is_tarball(),
+            entries: members.iter().map(|e| e.raw_path.clone()).collect(),
+            path: join(dir, &open_name),
+            temp_root,
+            target: OpenTarget::Tab(entity),
         };
         self.operation_with_password(operation, needs_password)
     }
@@ -917,6 +975,15 @@ impl App {
                 return self.open_folder(home);
             }
             Action::OpenAsArchive => {
+                // A file inside the open archive
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && tab.is_archive()
+                    && let [item] = &tab.selected().collect::<Vec<_>>()[..]
+                    && !item.is_dir
+                {
+                    let path = item.path.clone();
+                    return self.open_nested(entity, &path);
+                }
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
                     && !tab.is_archive()
                     && let [path] = &tab.selected_fs_paths()[..]
@@ -993,6 +1060,7 @@ impl App {
                 }
                 tab::Command::OpenEntry(path) => tasks.push(self.open_entry(entity, &path)),
                 tab::Command::Reload => tasks.push(self.load_tab(entity)),
+                tab::Command::OpenNested(path) => tasks.push(self.open_nested(entity, &path)),
                 tab::Command::OpenFile(path) => open_path(&path),
                 tab::Command::OpenArchiveTab(path) => tasks.push(self.open_archive(path)),
                 tab::Command::Navigate(path) => tasks.push(self.navigate(entity, path)),
@@ -1035,9 +1103,29 @@ impl App {
                     tasks.push(self.reload_archive(&archive));
                 }
                 match &operation {
-                    Operation::Open { .. } => {
+                    Operation::Open {
+                        target: OpenTarget::DefaultApp,
+                        ..
+                    } => {
                         if let Some(path) = &outcome.path {
                             open_path(path);
+                        }
+                    }
+                    Operation::Open {
+                        target: OpenTarget::Tab(entity),
+                        path: entered,
+                        temp_root,
+                        ..
+                    } => {
+                        let entity = *entity;
+                        if let Some(file) = outcome.path.clone()
+                            && let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                            && tab.is_archive()
+                        {
+                            tab.enter_nested(file, entered.clone(), temp_root.clone());
+                            self.sync_tab_header(entity);
+                            tasks.push(self.load_tab(entity));
+                            tasks.push(self.update_title());
                         }
                     }
                     Operation::Extract { dest, .. } => {
@@ -2122,7 +2210,8 @@ impl Application for App {
                     && tab.is_archive()
                     && tab.path == path
                 {
-                    let ok = result.is_ok();
+                    // Inner archives are private copies, not worth remembering
+                    let ok = result.is_ok() && !tab.is_nested();
                     tab.set_listing(result);
                     if ok {
                         self.remember_recent(&path);

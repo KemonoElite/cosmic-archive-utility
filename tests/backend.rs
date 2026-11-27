@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use cosmic_archive_utility::archive::{ArchiveFormat, ArchiveTree, CompressionLevel};
 use cosmic_archive_utility::config::{ExtractLayout, OverwriteMode};
-use cosmic_archive_utility::operation::Operation;
+use cosmic_archive_utility::operation::{OpenTarget, Operation};
 use cosmic_archive_utility::sevenzip::{self, Controller, Error};
 
 fn bin() -> Option<PathBuf> {
@@ -249,9 +249,10 @@ async fn tarball_listing_and_selection() {
         archive,
         password: None,
         tarball: true,
-        entry: entry.raw_path.clone(),
+        entries: vec![entry.raw_path.clone()],
         path: entry.path.clone(),
         temp_root: temp.path().to_path_buf(),
+        target: OpenTarget::DefaultApp,
     }
     .perform(bin, Controller::default())
     .await
@@ -412,4 +413,77 @@ async fn reports_broken_archives() {
         Err(Error::Failed(message)) => assert!(!message.is_empty()),
         other => panic!("unexpected {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn nested_split_encrypted_archive() {
+    let Some(bin) = bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+
+    // An encrypted 7z split into volumes...
+    let inner_src = dir.path().join("secret.bin");
+    let data: Vec<u8> = (0..90_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+        .collect();
+    fs::write(&inner_src, &data).unwrap();
+    let pack = dir.path().join("pack");
+    fs::create_dir_all(&pack).unwrap();
+    let status = std::process::Command::new(&bin)
+        .args([
+            "a", "-t7z", "-mx0", "-pinner", "-mhe=on", "-v32k", "-bso0", "-bsp0",
+        ])
+        .arg(pack.join("inner.7z"))
+        .arg(&inner_src)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let volumes = fs::read_dir(&pack).unwrap().count();
+    assert!(volumes >= 3, "expected several volumes, got {volumes}");
+
+    // ...stored in an outer archive
+    let outer = dir.path().join("outer.zip");
+    create_op(outer.clone(), vec![pack], ArchiveFormat::Zip, None)
+        .perform(bin.clone(), Controller::default())
+        .await
+        .unwrap();
+
+    let listing = sevenzip::list(&bin, &outer, None).await.unwrap();
+    let tree = ArchiveTree::new(&listing.entries);
+    let siblings: Vec<String> = tree
+        .get("pack")
+        .unwrap()
+        .files
+        .iter()
+        .map(|&i| cosmic_archive_utility::archive::file_name(&listing.entries[i].path).to_string())
+        .collect();
+    // Clicking any volume opens the set from its first volume
+    let (opener, members) =
+        cosmic_archive_utility::archive::volume_set(&siblings, "inner.7z.002").unwrap();
+    assert_eq!(opener, "inner.7z.001");
+    assert_eq!(members.len(), volumes);
+
+    let temp = tempfile::tempdir().unwrap();
+    let outcome = Operation::Open {
+        archive: outer,
+        password: None,
+        tarball: false,
+        entries: members.iter().map(|m| format!("pack/{m}")).collect(),
+        path: format!("pack/{opener}"),
+        temp_root: temp.path().to_path_buf(),
+        target: OpenTarget::DefaultApp,
+    }
+    .perform(bin.clone(), Controller::default())
+    .await
+    .unwrap();
+    let inner = outcome.path.unwrap();
+
+    // The inner archive is locked, and opens with its own password
+    assert_eq!(
+        sevenzip::list(&bin, &inner, None).await.unwrap_err(),
+        Error::PasswordRequired
+    );
+    let inner_listing = sevenzip::list(&bin, &inner, Some("inner")).await.unwrap();
+    assert_eq!(inner_listing.info.volumes, Some(volumes as u64));
+    assert_eq!(inner_listing.entries[0].path, "secret.bin");
+    assert_eq!(inner_listing.entries[0].size, 90_000);
 }

@@ -113,6 +113,9 @@ pub fn context_menu(
         } else if selected_dirs == 0 {
             children.push(item(fl!("open-item"), Action::Open));
         }
+        if selected == 1 && selected_dirs == 0 {
+            children.push(item(fl!("open-as-archive"), Action::OpenAsArchive));
+        }
         children.push(menu::Item::Divider);
         children.push(item(fl!("extract-to"), Action::ExtractTo));
         children.push(item(fl!("extract-here"), Action::ExtractHere));

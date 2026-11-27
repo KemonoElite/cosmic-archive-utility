@@ -482,6 +482,62 @@ fn split_extension(name: &str) -> (&str, &str) {
     }
 }
 
+/// Groups multi-volume archive names: the set a name belongs to and its order in it.
+///
+/// Handles `name.part1.rar`, old style `name.rar` + `name.r00`, numbered volumes such as
+/// `name.7z.001` / `name.zip.001` / `name.001`, and split zips (`name.z01` + `name.zip`).
+/// The lowest order is the volume 7-Zip opens.
+fn volume_key(name: &str) -> Option<(String, u32)> {
+    let lower = name.to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix(".rar") {
+        if let Some((base, num)) = stem.rsplit_once(".part")
+            && !num.is_empty()
+            && num.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some((format!("part:{base}"), num.parse().unwrap_or(0)));
+        }
+        return Some((format!("rar:{stem}"), 0));
+    }
+    let (base, ext) = lower.rsplit_once('.')?;
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    if ext == "zip" {
+        return Some((format!("zip:{base}"), 0));
+    }
+    if ext.len() == 3 {
+        let (first, rest) = ext.split_at(1);
+        if first == "r" && digits(rest) {
+            return Some((format!("rar:{base}"), rest.parse::<u32>().unwrap_or(0) + 1));
+        }
+        if first == "z" && digits(rest) {
+            return Some((format!("zip:{base}"), rest.parse().unwrap_or(0)));
+        }
+        if digits(ext) {
+            return Some((format!("num:{base}"), ext.parse().unwrap_or(0)));
+        }
+    }
+    None
+}
+
+/// The volumes of a split archive among `siblings`, the names in the same folder.
+///
+/// Returns the name to open and every volume, or `None` when `name` is a single file.
+pub fn volume_set(siblings: &[String], name: &str) -> Option<(String, Vec<String>)> {
+    let (key, _) = volume_key(name)?;
+    let mut members: Vec<(u32, String)> = siblings
+        .iter()
+        .filter_map(|s| {
+            let (k, order) = volume_key(s)?;
+            (k == key).then(|| (order, s.clone()))
+        })
+        .collect();
+    if members.len() < 2 {
+        return None;
+    }
+    members.sort();
+    let opener = members[0].1.clone();
+    Some((opener, members.into_iter().map(|(_, n)| n).collect()))
+}
+
 /// Glob patterns for the open dialog filter.
 pub const OPEN_GLOBS: &[&str] = &[
     "*.7z",
@@ -578,6 +634,35 @@ mod tests {
         assert_eq!(archive_stem(Path::new("notes.zip")), "notes");
         assert_eq!(archive_stem(Path::new("v1.2.zip")), "v1.2");
         assert_eq!(archive_stem(Path::new("README")), "README");
+    }
+
+    #[test]
+    fn finds_volume_sets() {
+        let names: Vec<String> = [
+            "movie.part2.rar",
+            "movie.part1.rar",
+            "movie.part10.rar",
+            "other.rar",
+            "old.rar",
+            "old.r00",
+            "old.r01",
+            "disk.7z.001",
+            "disk.7z.002",
+            "split.z01",
+            "split.zip",
+            "readme.txt",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        let (open, all) = volume_set(&names, "movie.part2.rar").unwrap();
+        assert_eq!(open, "movie.part1.rar");
+        assert_eq!(all.len(), 3);
+        assert_eq!(volume_set(&names, "other.rar"), None);
+        assert_eq!(volume_set(&names, "old.r01").unwrap().0, "old.rar");
+        assert_eq!(volume_set(&names, "disk.7z.002").unwrap().0, "disk.7z.001");
+        assert_eq!(volume_set(&names, "split.z01").unwrap().0, "split.zip");
+        assert_eq!(volume_set(&names, "readme.txt"), None);
     }
 
     #[test]
