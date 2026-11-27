@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use cosmic::app::Core;
+use cosmic::widget::menu::action::MenuAction;
+use cosmic::widget::menu::key_bind::KeyBind;
+use cosmic::widget::menu::{self, ItemHeight, ItemWidth};
+use cosmic::widget::responsive_menu_bar;
+use cosmic::{Element, theme};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::LazyLock;
+
+use crate::app::{Action, Message};
+use crate::config::Config;
+use crate::fl;
+use crate::tab::{self, Heading, Tab};
+
+static MENU_ID: LazyLock<cosmic::widget::Id> =
+    LazyLock::new(|| cosmic::widget::Id::new("responsive-menu"));
+
+const fn menu_button_optional(
+    label: String,
+    action: Action,
+    enabled: bool,
+) -> menu::Item<Action, String> {
+    if enabled {
+        menu::Item::Button(label, None, action)
+    } else {
+        menu::Item::ButtonDisabled(label, None, action)
+    }
+}
+
+/// A menu action dispatched to the tab the menu was opened on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TabAction(pub Action);
+
+impl MenuAction for TabAction {
+    type Message = tab::Message;
+
+    fn message(&self) -> tab::Message {
+        tab::Message::ContextAction(self.0)
+    }
+}
+
+/// The right-click menu of the item list.
+pub fn context_menu(
+    tab: &Tab,
+    key_binds: &HashMap<KeyBind, Action>,
+) -> Vec<menu::Tree<tab::Message>> {
+    let item = |label: String, action: Action| menu::Item::Button(label, None, TabAction(action));
+    let item_optional = |label: String, action: Action, enabled: bool| {
+        if enabled {
+            menu::Item::Button(label, None, TabAction(action))
+        } else {
+            menu::Item::ButtonDisabled(label, None, TabAction(action))
+        }
+    };
+
+    let selected = tab.selected_count();
+    let selected_dirs = tab.selected().filter(|i| i.is_dir).count();
+    let writable = tab.is_writable();
+
+    let mut children: Vec<menu::Item<TabAction, String>> = Vec::new();
+    if selected > 0 {
+        if selected == 1 && selected_dirs == 1 {
+            children.push(item(fl!("open-folder"), Action::Open));
+        } else if selected_dirs == 0 {
+            children.push(item(fl!("open-item"), Action::Open));
+        }
+        children.push(menu::Item::Divider);
+        children.push(item(fl!("extract-to"), Action::ExtractTo));
+        children.push(item(fl!("extract-here"), Action::ExtractHere));
+        children.push(menu::Item::Divider);
+        children.push(item_optional(
+            fl!("rename"),
+            Action::Rename,
+            writable && selected == 1,
+        ));
+        children.push(item_optional(fl!("delete"), Action::Delete, writable));
+        children.push(menu::Item::Divider);
+        children.push(item(fl!("show-details"), Action::ToggleDetails));
+    } else {
+        children.push(item(fl!("extract-to"), Action::ExtractTo));
+        children.push(item(fl!("extract-here"), Action::ExtractHere));
+        children.push(menu::Item::Divider);
+        children.push(item_optional(fl!("add-files"), Action::AddFiles, writable));
+        children.push(item_optional(
+            fl!("add-folder"),
+            Action::AddFolder,
+            writable,
+        ));
+        children.push(menu::Item::Divider);
+        children.push(item(fl!("select-all"), Action::SelectAll));
+        children.push(item(fl!("reload"), Action::Reload));
+    }
+
+    let key_binds: HashMap<KeyBind, TabAction> = key_binds
+        .iter()
+        .map(|(key_bind, action)| (key_bind.clone(), TabAction(*action)))
+        .collect();
+    menu::items(&key_binds, children)
+}
+
+pub fn menu_bar<'a>(
+    core: &Core,
+    tab_opt: Option<&Tab>,
+    config: &Config,
+    key_binds: &HashMap<KeyBind, Action>,
+    recents: &[PathBuf],
+) -> Element<'a, Message> {
+    let ready = tab_opt.is_some_and(Tab::is_ready);
+    let writable = tab_opt.is_some_and(Tab::is_writable);
+    let selected = tab_opt.map_or(0, Tab::selected_count);
+    let sort = tab_opt.map(|tab| tab.sort);
+    let sort_item = |label, heading, ascending| {
+        menu::Item::CheckBox(
+            label,
+            None,
+            sort == Some((heading, ascending)),
+            Action::SetSort(heading, ascending),
+        )
+    };
+
+    let mut file_menu = vec![
+        menu::Item::Button(fl!("menu-open"), None, Action::OpenArchive),
+        menu::Item::Button(fl!("menu-new"), None, Action::NewArchive),
+    ];
+    if !recents.is_empty() {
+        file_menu.push(menu::Item::Folder(
+            fl!("open-recent"),
+            recents
+                .iter()
+                .enumerate()
+                .map(|(i, path)| {
+                    let name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    menu::Item::Button(name, None, Action::OpenRecent(i))
+                })
+                .chain([
+                    menu::Item::Divider,
+                    menu::Item::Button(fl!("clear-recents"), None, Action::ClearRecents),
+                ])
+                .collect(),
+        ));
+    }
+    file_menu.extend([
+        menu::Item::Divider,
+        menu_button_optional(fl!("extract-to"), Action::ExtractTo, ready),
+        menu_button_optional(fl!("extract-here"), Action::ExtractHere, ready),
+        menu::Item::Divider,
+        menu_button_optional(fl!("test-archive"), Action::TestArchive, ready),
+        menu_button_optional(fl!("reload"), Action::Reload, tab_opt.is_some()),
+        menu::Item::Divider,
+        menu_button_optional(fl!("close-tab"), Action::TabClose, tab_opt.is_some()),
+        menu::Item::Button(fl!("quit"), None, Action::Quit),
+    ]);
+
+    responsive_menu_bar()
+        .item_height(ItemHeight::Dynamic(40))
+        .item_width(ItemWidth::Uniform(280))
+        .spacing(theme::spacing().space_xxxs.into())
+        .into_element(
+            core,
+            key_binds,
+            MENU_ID.clone(),
+            Message::Surface,
+            vec![
+                (fl!("file"), file_menu),
+                (
+                    fl!("edit"),
+                    vec![
+                        menu_button_optional(fl!("add-files"), Action::AddFiles, writable),
+                        menu_button_optional(fl!("add-folder"), Action::AddFolder, writable),
+                        menu::Item::Divider,
+                        menu_button_optional(
+                            fl!("rename"),
+                            Action::Rename,
+                            writable && selected == 1,
+                        ),
+                        menu_button_optional(
+                            fl!("delete"),
+                            Action::Delete,
+                            writable && selected > 0,
+                        ),
+                        menu::Item::Divider,
+                        menu_button_optional(fl!("select-all"), Action::SelectAll, ready),
+                        menu_button_optional(fl!("search"), Action::SearchActivate, ready),
+                    ],
+                ),
+                (
+                    fl!("view"),
+                    vec![
+                        menu_button_optional(fl!("go-up"), Action::GoUp, ready),
+                        menu::Item::Divider,
+                        menu::Item::Folder(
+                            fl!("sort-by"),
+                            vec![
+                                sort_item(fl!("sort-a-z"), Heading::Name, true),
+                                sort_item(fl!("sort-z-a"), Heading::Name, false),
+                                sort_item(fl!("sort-newest-first"), Heading::Modified, false),
+                                sort_item(fl!("sort-oldest-first"), Heading::Modified, true),
+                                sort_item(fl!("sort-smallest-to-largest"), Heading::Size, true),
+                                sort_item(fl!("sort-largest-to-smallest"), Heading::Size, false),
+                            ],
+                        ),
+                        menu::Item::CheckBox(
+                            fl!("folders-first"),
+                            None,
+                            config.folders_first,
+                            Action::ToggleFoldersFirst,
+                        ),
+                        menu::Item::CheckBox(
+                            fl!("show-details"),
+                            None,
+                            config.show_details,
+                            Action::ToggleDetails,
+                        ),
+                        menu::Item::Divider,
+                        menu::Item::Button(fl!("menu-settings"), None, Action::Settings),
+                        menu::Item::Divider,
+                        menu::Item::Button(fl!("menu-about"), None, Action::About),
+                    ],
+                ),
+            ],
+        )
+}

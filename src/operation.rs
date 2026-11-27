@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Long running archive operations, each backed by one or two 7-Zip processes.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::archive::{ArchiveFormat, CompressionLevel, archive_stem, unique_path};
+use crate::config::{ExtractLayout, OverwriteMode};
+use crate::fl;
+use crate::sevenzip::{self, Controller, Error, Invocation, ProgressFrom, password_arg};
+
+/// Switches shared by commands that report progress on stdout.
+const PROGRESS_SWITCHES: [&str; 4] = ["-bsp1", "-bso0", "-bse2", "-sccUTF-8"];
+
+#[derive(Clone, Debug)]
+pub enum Operation {
+    /// Extracts the whole archive, or the given entries, to `dest`.
+    Extract {
+        archive: PathBuf,
+        password: Option<String>,
+        tarball: bool,
+        /// Raw 7-Zip paths. Empty extracts everything.
+        entries: Vec<String>,
+        /// Folder inside the archive the entries are in, removed from their paths.
+        strip_prefix: String,
+        dest: PathBuf,
+        layout: ExtractLayout,
+        overwrite: OverwriteMode,
+    },
+    /// Extracts one file to a private folder so it can be opened.
+    Open {
+        archive: PathBuf,
+        password: Option<String>,
+        tarball: bool,
+        entry: String,
+        path: String,
+        temp_root: PathBuf,
+    },
+    Create {
+        output: PathBuf,
+        sources: Vec<PathBuf>,
+        format: ArchiveFormat,
+        level: CompressionLevel,
+        password: Option<String>,
+        encrypt_names: bool,
+    },
+    /// Adds files and folders to `target_dir` inside the archive.
+    Add {
+        archive: PathBuf,
+        password: Option<String>,
+        sources: Vec<PathBuf>,
+        target_dir: String,
+    },
+    Delete {
+        archive: PathBuf,
+        password: Option<String>,
+        entries: Vec<String>,
+    },
+    Rename {
+        archive: PathBuf,
+        password: Option<String>,
+        pairs: Vec<(String, String)>,
+    },
+    Test {
+        archive: PathBuf,
+        password: Option<String>,
+    },
+}
+
+/// What a finished operation produced.
+#[derive(Clone, Debug, Default)]
+pub struct Outcome {
+    /// The extracted item or folder, the created archive, or the opened file.
+    pub path: Option<PathBuf>,
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+impl Operation {
+    /// The archive this operation reads or writes.
+    pub fn archive(&self) -> &Path {
+        match self {
+            Self::Extract { archive, .. }
+            | Self::Open { archive, .. }
+            | Self::Add { archive, .. }
+            | Self::Delete { archive, .. }
+            | Self::Rename { archive, .. }
+            | Self::Test { archive, .. } => archive,
+            Self::Create { output, .. } => output,
+        }
+    }
+
+    /// Returns the same operation using `new_password`.
+    pub fn with_password(mut self, new_password: String) -> Self {
+        match &mut self {
+            Self::Extract { password, .. }
+            | Self::Open { password, .. }
+            | Self::Add { password, .. }
+            | Self::Delete { password, .. }
+            | Self::Rename { password, .. }
+            | Self::Test { password, .. }
+            | Self::Create { password, .. } => *password = Some(new_password),
+        }
+        self
+    }
+
+    /// Operations that change the archive, so open tabs must be reloaded.
+    pub const fn modifies_archive(&self) -> bool {
+        matches!(
+            self,
+            Self::Add { .. } | Self::Delete { .. } | Self::Rename { .. } | Self::Create { .. }
+        )
+    }
+
+    pub fn pending_text(&self) -> String {
+        let name = display_name(self.archive());
+        match self {
+            Self::Extract { .. } => fl!("pending-extract", name = name),
+            Self::Open { path, .. } => {
+                fl!(
+                    "pending-open",
+                    name = crate::archive::file_name(path).to_string()
+                )
+            }
+            Self::Create { .. } => fl!("pending-create", name = name),
+            Self::Add { sources, .. } => {
+                fl!("pending-add", items = sources.len(), name = name)
+            }
+            Self::Delete { entries, .. } => {
+                fl!("pending-delete", items = entries.len(), name = name)
+            }
+            Self::Rename { .. } => fl!("pending-rename", name = name),
+            Self::Test { .. } => fl!("pending-test", name = name),
+        }
+    }
+
+    pub fn completed_text(&self) -> String {
+        let name = display_name(self.archive());
+        match self {
+            Self::Extract { .. } => fl!("completed-extract", name = name),
+            Self::Open { .. } => String::new(),
+            Self::Create { .. } => fl!("completed-create", name = name),
+            Self::Add { sources, .. } => {
+                fl!("completed-add", items = sources.len(), name = name)
+            }
+            Self::Delete { entries, .. } => {
+                fl!("completed-delete", items = entries.len(), name = name)
+            }
+            Self::Rename { .. } => fl!("completed-rename", name = name),
+            Self::Test { .. } => fl!("completed-test", name = name),
+        }
+    }
+
+    pub async fn perform(self, bin: PathBuf, controller: Controller) -> Result<Outcome, Error> {
+        match self {
+            Self::Extract {
+                archive,
+                password,
+                tarball,
+                entries,
+                strip_prefix,
+                dest,
+                layout,
+                overwrite,
+            } => {
+                extract(
+                    &bin,
+                    &archive,
+                    password.as_deref(),
+                    tarball,
+                    &entries,
+                    strip_prefix,
+                    dest,
+                    layout,
+                    overwrite,
+                    &controller,
+                )
+                .await
+            }
+            Self::Open {
+                archive,
+                password,
+                tarball,
+                entry,
+                path,
+                temp_root,
+            } => {
+                tokio::fs::create_dir_all(&temp_root).await?;
+                let (producer, main, progress) =
+                    extract_invocations(&archive, password.as_deref(), tarball, &temp_root);
+                let main = main.arg(entry);
+                sevenzip::run(
+                    &bin,
+                    producer,
+                    main,
+                    progress,
+                    password.is_some(),
+                    &controller,
+                )
+                .await?;
+                let file = temp_root.join(&path);
+                if file.exists() {
+                    Ok(Outcome { path: Some(file) })
+                } else {
+                    Err(Error::Failed(fl!("extracted-file-missing")))
+                }
+            }
+            Self::Create {
+                output,
+                sources,
+                format,
+                level,
+                password,
+                encrypt_names,
+            } => {
+                let result = create(
+                    &bin,
+                    &output,
+                    &sources,
+                    format,
+                    level,
+                    password.as_deref(),
+                    encrypt_names,
+                    &controller,
+                )
+                .await;
+                if result.is_err() {
+                    // Do not leave a partial archive behind
+                    let _ = tokio::fs::remove_file(&output).await;
+                }
+                result.map(|()| Outcome { path: Some(output) })
+            }
+            Self::Add {
+                archive,
+                password,
+                sources,
+                target_dir,
+            } => add(
+                &bin,
+                &archive,
+                password.as_deref(),
+                &sources,
+                &target_dir,
+                &controller,
+            )
+            .await
+            .map(|()| Outcome::default()),
+            Self::Delete {
+                archive,
+                password,
+                entries,
+            } => {
+                let main = Invocation::new(["d", "-spd"])
+                    .args(PROGRESS_SWITCHES)
+                    .args(password.as_deref().map(|p| password_arg(Some(p))))
+                    .arg("--")
+                    .arg(&archive);
+                let (main, _list) = main.paths(&entries)?;
+                sevenzip::run(
+                    &bin,
+                    None,
+                    main,
+                    ProgressFrom::Stdout,
+                    password.is_some(),
+                    &controller,
+                )
+                .await
+                .map(|_| Outcome::default())
+            }
+            Self::Rename {
+                archive,
+                password,
+                pairs,
+            } => {
+                let main = Invocation::new(["rn", "-spd"])
+                    .args(PROGRESS_SWITCHES)
+                    .args(password.as_deref().map(|p| password_arg(Some(p))))
+                    .arg("--")
+                    .arg(&archive);
+                let flat: Vec<String> = pairs.into_iter().flat_map(|(a, b)| [a, b]).collect();
+                let (main, _list) = main.paths(&flat)?;
+                sevenzip::run(
+                    &bin,
+                    None,
+                    main,
+                    ProgressFrom::Stdout,
+                    password.is_some(),
+                    &controller,
+                )
+                .await
+                .map(|_| Outcome::default())
+            }
+            Self::Test { archive, password } => {
+                let main = Invocation::new(["t"])
+                    .args(PROGRESS_SWITCHES)
+                    .arg(password_arg(password.as_deref()))
+                    .arg("--")
+                    .arg(&archive);
+                sevenzip::run(
+                    &bin,
+                    None,
+                    main,
+                    ProgressFrom::Stdout,
+                    password.is_some(),
+                    &controller,
+                )
+                .await
+                .map(|_| Outcome::default())
+            }
+        }
+    }
+}
+
+fn output_arg(dir: &Path) -> OsString {
+    let mut arg = OsString::from("-o");
+    arg.push(dir);
+    arg
+}
+
+/// Builds the processes that extract `archive` into `dir`. Item paths may be
+/// appended to the returned main invocation.
+fn extract_invocations(
+    archive: &Path,
+    password: Option<&str>,
+    tarball: bool,
+    dir: &Path,
+) -> (Option<Invocation>, Invocation, ProgressFrom) {
+    if tarball {
+        (
+            Some(sevenzip::tarball_producer(archive, password, true)),
+            Invocation::new([
+                "x",
+                "-y",
+                "-spd",
+                "-si",
+                "-ttar",
+                "-bsp0",
+                "-bso0",
+                "-bse2",
+                "-sccUTF-8",
+            ])
+            .arg(output_arg(dir))
+            .arg("--"),
+            ProgressFrom::ProducerStderr,
+        )
+    } else {
+        (
+            None,
+            Invocation::new(["x", "-y", "-spd"])
+                .args(PROGRESS_SWITCHES)
+                .arg(password_arg(password))
+                .arg(output_arg(dir))
+                .arg("--")
+                .arg(archive),
+            ProgressFrom::Stdout,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn extract(
+    bin: &Path,
+    archive: &Path,
+    password: Option<&str>,
+    tarball: bool,
+    entries: &[String],
+    strip_prefix: String,
+    dest: PathBuf,
+    layout: ExtractLayout,
+    overwrite: OverwriteMode,
+    controller: &Controller,
+) -> Result<Outcome, Error> {
+    tokio::fs::create_dir_all(&dest).await?;
+    // Extract next to the destination first, so the result can be moved into place
+    // with a rename and conflicts are handled by us rather than by 7-Zip.
+    let staging = tempfile::Builder::new()
+        .prefix(".archive-utility-")
+        .tempdir_in(&dest)?;
+
+    let (producer, main, progress) =
+        extract_invocations(archive, password, tarball, staging.path());
+    let (main, _list) = main.paths(entries)?;
+    sevenzip::run(
+        bin,
+        producer,
+        main,
+        progress,
+        password.is_some(),
+        controller,
+    )
+    .await?;
+
+    let staging_path = staging.path().to_path_buf();
+    let stem = archive_stem(archive);
+    // A selection always lands directly in the destination
+    let layout = if entries.is_empty() {
+        layout
+    } else {
+        ExtractLayout::Direct
+    };
+    let placed = tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
+        let mut root = staging_path.join(&strip_prefix);
+        if strip_prefix.is_empty() || !root.is_dir() {
+            root.clone_from(&staging_path);
+        }
+        let top: Vec<PathBuf> = fs::read_dir(&root)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        let target_of = |item: &Path| dest.join(item.file_name().unwrap_or_default());
+        match layout {
+            ExtractLayout::Smart if top.len() == 1 => {
+                place(&top[0], &target_of(&top[0]), overwrite)
+            }
+            ExtractLayout::Smart | ExtractLayout::Folder => {
+                let name = if stem.is_empty() {
+                    fl!("extracted")
+                } else {
+                    stem
+                };
+                place(&root, &dest.join(name), overwrite)
+            }
+            ExtractLayout::Direct => {
+                let mut last = dest.clone();
+                for item in &top {
+                    last = place(item, &target_of(item), overwrite)?;
+                }
+                Ok(if top.len() == 1 { last } else { dest })
+            }
+        }
+    })
+    .await
+    .map_err(|err| Error::Io(err.to_string()))??;
+
+    // Removes whatever was skipped
+    drop(staging);
+    Ok(Outcome { path: Some(placed) })
+}
+
+/// Moves `src` to `dst`, resolving a conflict according to `mode`. Folders are merged.
+fn place(src: &Path, dst: &Path, mode: OverwriteMode) -> io::Result<PathBuf> {
+    let Ok(dst_meta) = fs::symlink_metadata(dst) else {
+        fs::rename(src, dst)?;
+        return Ok(dst.to_path_buf());
+    };
+    let src_is_dir = fs::symlink_metadata(src)?.is_dir();
+    match mode {
+        OverwriteMode::Rename => {
+            let target = unique_path(dst);
+            fs::rename(src, &target)?;
+            Ok(target)
+        }
+        OverwriteMode::Skip | OverwriteMode::Overwrite if src_is_dir && dst_meta.is_dir() => {
+            for child in fs::read_dir(src)? {
+                let child = child?;
+                place(&child.path(), &dst.join(child.file_name()), mode)?;
+            }
+            Ok(dst.to_path_buf())
+        }
+        OverwriteMode::Skip => Ok(dst.to_path_buf()),
+        OverwriteMode::Overwrite => {
+            if dst_meta.is_dir() {
+                fs::remove_dir_all(dst)?;
+            } else {
+                fs::remove_file(dst)?;
+            }
+            fs::rename(src, dst)?;
+            Ok(dst.to_path_buf())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create(
+    bin: &Path,
+    output: &Path,
+    sources: &[PathBuf],
+    format: ArchiveFormat,
+    level: CompressionLevel,
+    password: Option<&str>,
+    encrypt_names: bool,
+    controller: &Controller,
+) -> Result<(), Error> {
+    if output.exists() {
+        return Err(Error::Failed(fl!("file-already-exists")));
+    }
+    let level_arg = format!("-mx{}", level.mx());
+    let type_arg = format!("-t{}", format.seven_zip_type());
+
+    if format.is_compressed_tarball() {
+        let producer = Invocation::new([
+            "a",
+            "-ttar",
+            "-so",
+            "-an",
+            "-bsp2",
+            "-sccUTF-8",
+            "-spd",
+            "--",
+        ])
+        .args(sources);
+        let mut stdin_name = OsString::from("-si");
+        stdin_name.push(format!("{}.tar", archive_stem(output)));
+        let main = Invocation::new([
+            "a",
+            type_arg.as_str(),
+            level_arg.as_str(),
+            "-bsp0",
+            "-bso0",
+            "-bse2",
+            "-sccUTF-8",
+        ])
+        .arg(stdin_name)
+        .arg("--")
+        .arg(output);
+        sevenzip::run(
+            bin,
+            Some(producer),
+            main,
+            ProgressFrom::ProducerStderr,
+            false,
+            controller,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let mut main = Invocation::new(["a", type_arg.as_str(), "-spd"]).args(PROGRESS_SWITCHES);
+    if format.supports_level() {
+        main = main.arg(level_arg);
+    }
+    if let Some(password) = password.filter(|p| !p.is_empty())
+        && format.supports_password()
+    {
+        main = main.arg(password_arg(Some(password)));
+        match format {
+            ArchiveFormat::SevenZip if encrypt_names => main = main.arg("-mhe=on"),
+            ArchiveFormat::Zip => main = main.arg("-mem=AES256"),
+            _ => {}
+        }
+    }
+    let main = main.arg("--").arg(output).args(sources);
+    sevenzip::run(bin, None, main, ProgressFrom::Stdout, false, controller).await?;
+    Ok(())
+}
+
+async fn add(
+    bin: &Path,
+    archive: &Path,
+    password: Option<&str>,
+    sources: &[PathBuf],
+    target_dir: &str,
+    controller: &Controller,
+) -> Result<(), Error> {
+    let main = Invocation::new(["a", "-spd"])
+        .args(PROGRESS_SWITCHES)
+        .args(password.map(|p| password_arg(Some(p))));
+
+    if target_dir.is_empty() {
+        // 7-Zip stores absolute paths by their last component
+        let main = main.arg("--").arg(archive).args(sources);
+        sevenzip::run(
+            bin,
+            None,
+            main,
+            ProgressFrom::Stdout,
+            password.is_some(),
+            controller,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // To add into a folder, mirror the folder in a staging directory with links to the
+    // sources. 7-Zip follows symbolic links by default, so their content is stored.
+    let staging = tempfile::Builder::new()
+        .prefix("archive-utility-add-")
+        .tempdir()?;
+    let dir = staging.path().join(target_dir);
+    fs::create_dir_all(&dir)?;
+    for source in sources {
+        let Some(name) = source.file_name() else {
+            continue;
+        };
+        std::os::unix::fs::symlink(source, dir.join(name))?;
+    }
+    let top = target_dir.split('/').next().unwrap_or(target_dir);
+    let main = main.arg("--").arg(archive).arg(top).cwd(staging.path());
+    sevenzip::run(
+        bin,
+        None,
+        main,
+        ProgressFrom::Stdout,
+        password.is_some(),
+        controller,
+    )
+    .await?;
+    Ok(())
+}

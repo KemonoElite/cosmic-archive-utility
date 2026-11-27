@@ -1,0 +1,2210 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use cosmic::app::{Core, Task, context_drawer};
+use cosmic::cosmic_config;
+use cosmic::iced::keyboard::key::Physical;
+use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers};
+use cosmic::iced::widget::scrollable::{self, AbsoluteOffset};
+use cosmic::iced::{Alignment, Event, Length, Subscription, event};
+use cosmic::widget::about::About;
+use cosmic::widget::menu::action::MenuAction;
+use cosmic::widget::menu::key_bind::KeyBind;
+use cosmic::widget::segmented_button::{self, Entity};
+use cosmic::widget::{self, icon, settings};
+use cosmic::{Application, ApplicationExt, Element, cosmic_theme, executor, theme};
+
+use crate::archive::{ArchiveFormat, CompressionLevel, OPEN_GLOBS, file_name, join, parent};
+use crate::config::{AppTheme, Config, ExtractLayout, OverwriteMode, State};
+use crate::dnd::DroppedFiles;
+use crate::key_bind::key_binds;
+use crate::operation::{Operation, Outcome};
+use crate::sevenzip::{self, Controller};
+use crate::tab::{self, Heading, Tab};
+use crate::{fl, format_size, menu};
+
+#[derive(Clone, Debug)]
+pub struct Flags {
+    pub config_handler: Option<cosmic_config::Config>,
+    pub config: Config,
+    pub state_handler: Option<cosmic_config::Config>,
+    pub state: State,
+    /// Archives to open in tabs.
+    pub archives: Vec<PathBuf>,
+    /// Files to put in a new archive (`--compress`).
+    pub compress: Vec<PathBuf>,
+    /// Archives to extract next to themselves (`--extract-here`).
+    pub extract_here: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    About,
+    AddFiles,
+    AddFolder,
+    ClearRecents,
+    Delete,
+    ExtractHere,
+    ExtractTo,
+    GoUp,
+    ItemDown,
+    ItemUp,
+    NewArchive,
+    Open,
+    OpenArchive,
+    OpenRecent(usize),
+    Quit,
+    Reload,
+    Rename,
+    SearchActivate,
+    SelectAll,
+    SetSort(Heading, bool),
+    Settings,
+    TabClose,
+    TabNext,
+    TabPrev,
+    TestArchive,
+    ToggleDetails,
+    ToggleFoldersFirst,
+}
+
+impl MenuAction for Action {
+    type Message = Message;
+
+    fn message(&self) -> Message {
+        Message::Action(None, *self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContextPage {
+    About,
+    Details,
+    Settings,
+}
+
+/// What a file chooser was opened for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Chooser {
+    OpenArchives,
+    AddTo(Entity),
+    ExtractTo(Entity),
+    CompressSources,
+    CompressLocation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewArchive {
+    pub sources: Vec<PathBuf>,
+    pub dest: PathBuf,
+    pub name: String,
+    pub format: ArchiveFormat,
+    pub level: CompressionLevel,
+    pub password: String,
+    pub password_hidden: bool,
+    pub encrypt_names: bool,
+}
+
+impl NewArchive {
+    fn output(&self) -> PathBuf {
+        self.dest
+            .join(format!("{}{}", self.name.trim(), self.format.extension()))
+    }
+
+    /// A problem with the current values, if any.
+    fn problem(&self) -> Option<String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Some(String::new());
+        }
+        if name == "." || name == ".." {
+            return Some(fl!("name-invalid", filename = name));
+        }
+        if name.contains('/') {
+            return Some(fl!("name-no-slashes"));
+        }
+        if self.output().exists() {
+            return Some(fl!("file-already-exists"));
+        }
+        if self.sources.is_empty() {
+            return Some(String::new());
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum DialogPage {
+    NewArchive(NewArchive),
+    Rename {
+        entity: Entity,
+        from: String,
+        name: String,
+    },
+    Delete {
+        entity: Entity,
+        paths: Vec<String>,
+    },
+    Password {
+        operation: Box<Operation>,
+        password: String,
+        hidden: bool,
+        wrong: bool,
+    },
+    Error {
+        title: String,
+        body: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum Message {
+    Action(Option<Entity>, Action),
+    AppTheme(AppTheme),
+    Chosen(Chooser, Vec<PathBuf>),
+    ChooseFiles(Chooser, bool),
+    ChooserFailed(String),
+    CloseToast(widget::ToastId),
+    Config(Config),
+    DialogCancel,
+    DialogComplete,
+    DialogUpdate(DialogPage),
+    Dropped(Vec<PathBuf>),
+    Key(Modifiers, Key, Physical),
+    LaunchUrl(String),
+    Listed(
+        Entity,
+        PathBuf,
+        Result<Arc<crate::archive::Listing>, sevenzip::Error>,
+    ),
+    ModifiersChanged(Modifiers),
+    None,
+    OpenPath(PathBuf),
+    OperationCancelAll,
+    OperationComplete(u64, Result<Outcome, sevenzip::Error>),
+    OperationTick,
+    SearchClear,
+    SearchInput(String),
+    SetCompressionLevel(CompressionLevel),
+    SetDefaultFormat(ArchiveFormat),
+    SetExtractLayout(ExtractLayout),
+    SetOpenFolderAfterExtract(bool),
+    SetOverwrite(OverwriteMode),
+    SetSevenZipPath(String),
+    SetSingleClick(bool),
+    SevenZipDetected(Option<PathBuf>, Option<String>),
+    Surface(cosmic::surface::Action<Message>),
+    SystemThemeModeChange,
+    TabActivate(Entity),
+    TabClose(Option<Entity>),
+    TabMessage(Option<Entity>, tab::Message),
+    ToggleContextPage(ContextPage),
+}
+
+pub struct App {
+    core: Core,
+    about: About,
+    config_handler: Option<cosmic_config::Config>,
+    config: Config,
+    state_handler: Option<cosmic_config::Config>,
+    state: State,
+    key_binds: HashMap<KeyBind, Action>,
+    modifiers: Modifiers,
+    tab_model: segmented_button::SingleSelectModel,
+    context_page: ContextPage,
+    dialog_pages: VecDeque<DialogPage>,
+    dialog_text_input: widget::Id,
+    search_id: widget::Id,
+    search_active: bool,
+    toasts: widget::toaster::Toasts<Message>,
+    seven_zip: Option<PathBuf>,
+    seven_zip_version: Option<String>,
+    pending: BTreeMap<u64, (Operation, Controller)>,
+    next_operation: u64,
+    /// Quit once the operations started from the command line are done.
+    exit_when_idle: bool,
+    app_themes: Vec<String>,
+    layout_labels: Vec<String>,
+    overwrite_labels: Vec<String>,
+    level_labels: Vec<String>,
+}
+
+macro_rules! config_set {
+    ($app:expr, $name:ident, $value:expr) => {
+        match &$app.config_handler {
+            Some(config_handler) => {
+                if let Err(err) =
+                    paste::paste! { $app.config.[<set_ $name>](config_handler, $value) }
+                {
+                    log::warn!("failed to save config {:?}: {}", stringify!($name), err);
+                }
+            }
+            None => {
+                $app.config.$name = $value;
+                log::warn!(
+                    "failed to save config {:?}: no config handler",
+                    stringify!($name)
+                );
+            }
+        }
+    };
+}
+
+fn file_chooser(chooser: Chooser, folders: bool, multiple: bool, title: String) -> Task<Message> {
+    cosmic::task::future(async move {
+        use cosmic::dialog::file_chooser::{self, FileFilter, open};
+
+        let mut dialog = open::Dialog::new().title(title);
+        if chooser == Chooser::OpenArchives {
+            let mut archives = FileFilter::new(&fl!("archives"));
+            for glob in OPEN_GLOBS {
+                archives = archives.glob(glob);
+            }
+            dialog = dialog
+                .filter(archives)
+                .filter(FileFilter::new(&fl!("all-files")).glob("*"));
+        }
+        let result = match (folders, multiple) {
+            (false, false) => dialog.open_file().await.map(|r| vec![r.url().clone()]),
+            (false, true) => dialog.open_files().await.map(|r| r.urls().to_vec()),
+            (true, false) => dialog.open_folder().await.map(|r| vec![r.url().clone()]),
+            (true, true) => dialog.open_folders().await.map(|r| r.urls().to_vec()),
+        };
+        match result {
+            Ok(urls) => Message::Chosen(
+                chooser,
+                urls.into_iter()
+                    .filter_map(|url| url.to_file_path().ok())
+                    .collect(),
+            ),
+            Err(file_chooser::Error::Cancelled) => Message::None,
+            Err(err) => Message::ChooserFailed(err.to_string()),
+        }
+    })
+}
+
+/// Opens a file or folder with its default application.
+fn open_path(path: &Path) {
+    if let Err(err) = open::that_detached(path) {
+        log::warn!("failed to open {}: {err}", path.display());
+    }
+}
+
+impl App {
+    fn tab(&self, entity_opt: Option<Entity>) -> Option<(Entity, &Tab)> {
+        let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+        self.tab_model.data::<Tab>(entity).map(|tab| (entity, tab))
+    }
+
+    fn push_dialog(&mut self, page: DialogPage) -> Task<Message> {
+        self.dialog_pages.push_back(page);
+        // Prefilled names are selected, so typing replaces them
+        Task::batch([
+            widget::text_input::focus(self.dialog_text_input.clone()),
+            widget::text_input::select_all(self.dialog_text_input.clone()),
+        ])
+    }
+
+    fn toast(&mut self, toast: widget::Toast<Message>) -> Task<Message> {
+        self.toasts.push(toast).map(cosmic::Action::App)
+    }
+
+    fn error_dialog(&mut self, body: String) -> Task<Message> {
+        self.push_dialog(DialogPage::Error {
+            title: fl!("operation-failed"),
+            body,
+        })
+    }
+
+    fn update_title(&mut self) -> Task<Message> {
+        let title = match self.tab(None) {
+            Some((_, tab)) => format!("{} — {}", tab.location_title(), fl!("app-name")),
+            None => fl!("app-name"),
+        };
+        self.set_header_title(String::new());
+        match self.core.main_window_id() {
+            Some(id) => self.set_window_title(title, id),
+            None => Task::none(),
+        }
+    }
+
+    fn detect_seven_zip(&self) -> Task<Message> {
+        let configured = self.config.seven_zip_path.clone();
+        cosmic::task::future(async move {
+            let bin = sevenzip::find_binary(&configured);
+            let version = match &bin {
+                Some(bin) => sevenzip::version(bin).await,
+                None => None,
+            };
+            Message::SevenZipDetected(bin, version)
+        })
+    }
+
+    fn remember_recent(&mut self, path: &Path) {
+        let recent = self.state.with_recent(path.to_path_buf());
+        self.set_recents(recent);
+    }
+
+    fn set_recents(&mut self, recent: Vec<PathBuf>) {
+        match &self.state_handler {
+            Some(handler) => {
+                if let Err(err) = self.state.set_recent_archives(handler, recent) {
+                    log::warn!("failed to save recent archives: {err}");
+                }
+            }
+            None => self.state.recent_archives = recent,
+        }
+    }
+
+    fn open_archive(&mut self, path: PathBuf) -> Task<Message> {
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        // Re-use a tab that already shows this archive
+        let existing = self.tab_model.iter().find(|e| {
+            self.tab_model
+                .data::<Tab>(*e)
+                .is_some_and(|t| t.path == path)
+        });
+        if let Some(entity) = existing {
+            self.tab_model.activate(entity);
+            return self.update_title();
+        }
+
+        self.remember_recent(&path);
+        let tab = Tab::new(path, self.config.folders_first, self.config.single_click);
+        let title = tab.title.clone();
+        let entity = self
+            .tab_model
+            .insert()
+            .text(title)
+            .icon(
+                icon::from_name("package-x-generic-symbolic")
+                    .size(16)
+                    .icon(),
+            )
+            .data(tab)
+            .closable()
+            .activate()
+            .id();
+        Task::batch([self.load_tab(entity), self.update_title()])
+    }
+
+    fn load_tab(&mut self, entity: Entity) -> Task<Message> {
+        let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
+            return Task::none();
+        };
+        tab.status = tab::Status::Loading;
+        let path = tab.path.clone();
+        let password = tab.password.clone();
+        let bin = self.seven_zip.clone();
+        cosmic::task::future(async move {
+            let result = match bin {
+                Some(bin) => sevenzip::list(&bin, &path, password.as_deref())
+                    .await
+                    .map(Arc::new),
+                None => Err(sevenzip::Error::NotFound),
+            };
+            Message::Listed(entity, path, result)
+        })
+    }
+
+    fn reload_archive(&mut self, archive: &Path) -> Task<Message> {
+        let entities: Vec<Entity> = self
+            .tab_model
+            .iter()
+            .filter(|e| {
+                self.tab_model
+                    .data::<Tab>(*e)
+                    .is_some_and(|t| t.path == archive)
+            })
+            .collect();
+        Task::batch(entities.into_iter().map(|e| self.load_tab(e)))
+    }
+
+    fn operation(&mut self, operation: Operation) -> Task<Message> {
+        let Some(bin) = self.seven_zip.clone() else {
+            return self.error_dialog(fl!("seven-zip-missing-body"));
+        };
+        let id = self.next_operation;
+        self.next_operation += 1;
+        let controller = Controller::default();
+        self.pending
+            .insert(id, (operation.clone(), controller.clone()));
+        cosmic::task::future(async move {
+            let result = operation.perform(bin, controller).await;
+            Message::OperationComplete(id, result)
+        })
+    }
+
+    /// Starts `operation`, first asking for a password if it will need one.
+    fn operation_with_password(
+        &mut self,
+        operation: Operation,
+        needs_password: bool,
+    ) -> Task<Message> {
+        if needs_password {
+            self.push_dialog(DialogPage::Password {
+                operation: Box::new(operation),
+                password: String::new(),
+                hidden: true,
+                wrong: false,
+            })
+        } else {
+            self.operation(operation)
+        }
+    }
+
+    fn extract(&mut self, entity: Entity, dest: PathBuf) -> Task<Message> {
+        let Some(tab) = self.tab_model.data::<Tab>(entity) else {
+            return Task::none();
+        };
+        let Some(listing) = &tab.listing else {
+            return Task::none();
+        };
+        let entries = tab.selected_command_paths();
+        let strip_prefix = if entries.is_empty() {
+            String::new()
+        } else {
+            tab.selection_parent()
+        };
+        let needs_password = tab.needs_password_for_selection();
+        let operation = Operation::Extract {
+            archive: tab.path.clone(),
+            password: tab.password.clone(),
+            tarball: listing.is_tarball(),
+            entries,
+            strip_prefix,
+            dest,
+            layout: self.config.extract_layout,
+            overwrite: self.config.overwrite,
+        };
+        self.operation_with_password(operation, needs_password)
+    }
+
+    fn open_entry(&mut self, entity: Entity, path: &str) -> Task<Message> {
+        let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
+            return Task::none();
+        };
+        let temp_root = match tab.temp_root() {
+            Ok(root) => root,
+            Err(err) => return self.error_dialog(err.to_string()),
+        };
+        let Some(listing) = tab.listing.clone() else {
+            return Task::none();
+        };
+        let Some(entry) = listing.entries.iter().find(|e| e.path == path) else {
+            return Task::none();
+        };
+        let needs_password = entry.encrypted && tab.password.is_none();
+        let operation = Operation::Open {
+            archive: tab.path.clone(),
+            password: tab.password.clone(),
+            tarball: listing.is_tarball(),
+            entry: entry.raw_path.clone(),
+            path: path.to_string(),
+            temp_root,
+        };
+        self.operation_with_password(operation, needs_password)
+    }
+
+    fn new_archive_dialog(&mut self, sources: Vec<PathBuf>) -> Task<Message> {
+        let dest = sources
+            .first()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let name = match &sources[..] {
+            [single] => single
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            _ => fl!("untitled-archive"),
+        };
+        let name = if sources.len() > 1 {
+            dest.file_name()
+                .map_or(name.clone(), |n| n.to_string_lossy().into_owned())
+        } else {
+            name
+        };
+        self.push_dialog(DialogPage::NewArchive(NewArchive {
+            sources,
+            dest,
+            name,
+            format: self.config.default_format,
+            level: self.config.compression_level,
+            password: String::new(),
+            password_hidden: true,
+            encrypt_names: true,
+        }))
+    }
+
+    fn handle_action(&mut self, entity_opt: Option<Entity>, action: Action) -> Task<Message> {
+        let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+        match action {
+            Action::About => return self.update(Message::ToggleContextPage(ContextPage::About)),
+            Action::AddFiles | Action::AddFolder => {
+                if self.tab(Some(entity)).is_some_and(|(_, t)| t.is_writable()) {
+                    let folders = action == Action::AddFolder;
+                    let title = if folders {
+                        fl!("choose-folders-to-add")
+                    } else {
+                        fl!("choose-files-to-add")
+                    };
+                    return file_chooser(Chooser::AddTo(entity), folders, true, title);
+                }
+            }
+            Action::ClearRecents => self.set_recents(Vec::new()),
+            Action::Delete => {
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && tab.is_writable()
+                {
+                    let paths = tab.selected_paths();
+                    if !paths.is_empty() {
+                        return self.push_dialog(DialogPage::Delete { entity, paths });
+                    }
+                }
+            }
+            Action::ExtractHere => {
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && tab.is_ready()
+                {
+                    let dest = tab
+                        .path
+                        .parent()
+                        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+                    return self.extract(entity, dest);
+                }
+            }
+            Action::ExtractTo => {
+                if self.tab(Some(entity)).is_some_and(|(_, t)| t.is_ready()) {
+                    return file_chooser(
+                        Chooser::ExtractTo(entity),
+                        true,
+                        false,
+                        fl!("choose-destination"),
+                    );
+                }
+            }
+            Action::GoUp => return self.tab_message(Some(entity), tab::Message::GoUp),
+            Action::ItemDown => return self.tab_message(Some(entity), tab::Message::ItemDown),
+            Action::ItemUp => return self.tab_message(Some(entity), tab::Message::ItemUp),
+            Action::NewArchive => return self.new_archive_dialog(Vec::new()),
+            Action::Open => return self.tab_message(Some(entity), tab::Message::Open),
+            Action::OpenArchive => {
+                return file_chooser(Chooser::OpenArchives, false, true, fl!("choose-archive"));
+            }
+            Action::OpenRecent(index) => {
+                if let Some(path) = self.state.recent_archives.get(index).cloned() {
+                    return self.open_archive(path);
+                }
+            }
+            Action::Quit => return cosmic::iced::exit(),
+            Action::Reload => return self.load_tab(entity),
+            Action::Rename => {
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && tab.is_writable()
+                    && let [path] = &tab.selected_paths()[..]
+                {
+                    let name = file_name(path).to_string();
+                    return self.push_dialog(DialogPage::Rename {
+                        entity,
+                        from: path.clone(),
+                        name,
+                    });
+                }
+            }
+            Action::SearchActivate => {
+                if self.tab(Some(entity)).is_some_and(|(_, t)| t.is_ready()) {
+                    self.search_active = true;
+                    return widget::text_input::focus(self.search_id.clone());
+                }
+            }
+            Action::SelectAll => return self.tab_message(Some(entity), tab::Message::SelectAll),
+            Action::SetSort(heading, ascending) => {
+                return self.tab_message(Some(entity), tab::Message::SetSort(heading, ascending));
+            }
+            Action::Settings => {
+                return self.update(Message::ToggleContextPage(ContextPage::Settings));
+            }
+            Action::TabClose => return self.update(Message::TabClose(Some(entity))),
+            Action::TabNext | Action::TabPrev => {
+                let len = self.tab_model.len();
+                if len > 1
+                    && let Some(position) = self.tab_model.position(self.tab_model.active())
+                {
+                    let position = usize::from(position);
+                    let next = if action == Action::TabNext {
+                        (position + 1) % len
+                    } else {
+                        (position + len - 1) % len
+                    };
+                    if let Some(next) = self.tab_model.entity_at(next as u16) {
+                        return self.update(Message::TabActivate(next));
+                    }
+                }
+            }
+            Action::TestArchive => {
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && tab.is_ready()
+                {
+                    let needs_password = tab.needs_password_for_selection();
+                    let operation = Operation::Test {
+                        archive: tab.path.clone(),
+                        password: tab.password.clone(),
+                    };
+                    return self.operation_with_password(operation, needs_password);
+                }
+            }
+            Action::ToggleDetails => {
+                let show =
+                    !(self.core.window.show_context && self.context_page == ContextPage::Details);
+                config_set!(self, show_details, show);
+                self.context_page = ContextPage::Details;
+                self.core.window.show_context = show;
+            }
+            Action::ToggleFoldersFirst => {
+                config_set!(self, folders_first, !self.config.folders_first);
+                self.apply_tab_options();
+            }
+        }
+        Task::none()
+    }
+
+    fn apply_tab_options(&mut self) {
+        let entities: Vec<Entity> = self.tab_model.iter().collect();
+        for entity in entities {
+            if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                tab.set_options(self.config.folders_first, self.config.single_click);
+            }
+        }
+    }
+
+    fn tab_message(&mut self, entity_opt: Option<Entity>, message: tab::Message) -> Task<Message> {
+        let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+        let modifiers = self.modifiers;
+        let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
+            return Task::none();
+        };
+        let commands = tab.update(message, modifiers);
+        let scrollable_id = tab.scrollable_id.clone();
+        let mut tasks = Vec::with_capacity(commands.len() + 1);
+        for command in commands {
+            match command {
+                tab::Command::Action(action) => {
+                    tasks.push(self.handle_action(Some(entity), action))
+                }
+                tab::Command::OpenEntry(path) => tasks.push(self.open_entry(entity, &path)),
+                tab::Command::Reload => tasks.push(self.load_tab(entity)),
+                tab::Command::ScrollTo(y) => tasks.push(scrollable::scroll_to(
+                    scrollable_id.clone(),
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(y),
+                    },
+                )),
+                tab::Command::Surface(action) => {
+                    // re-type the tab's surface action the way its messages are re-typed
+                    let action =
+                        action.map(move |message| Message::TabMessage(Some(entity), message));
+                    tasks.push(self.update(Message::Surface(action)));
+                }
+            }
+        }
+        tasks.push(self.update_title());
+        Task::batch(tasks)
+    }
+
+    fn operation_complete(
+        &mut self,
+        id: u64,
+        result: Result<Outcome, sevenzip::Error>,
+    ) -> Task<Message> {
+        let Some((operation, _controller)) = self.pending.remove(&id) else {
+            return Task::none();
+        };
+        let mut tasks = Vec::new();
+        match result {
+            Ok(outcome) => {
+                if operation.modifies_archive() {
+                    let archive = operation.archive().to_path_buf();
+                    tasks.push(self.reload_archive(&archive));
+                }
+                match &operation {
+                    Operation::Open { .. } => {
+                        if let Some(path) = &outcome.path {
+                            open_path(path);
+                        }
+                    }
+                    Operation::Extract { dest, .. } => {
+                        let folder = match &outcome.path {
+                            Some(path) if path.is_dir() => path.clone(),
+                            _ => dest.clone(),
+                        };
+                        if self.config.open_folder_after_extract && !self.exit_when_idle {
+                            open_path(&folder);
+                        }
+                        let toast = widget::Toast::new(operation.completed_text())
+                            .action(fl!("show-in-folder"), move |_| {
+                                Message::OpenPath(folder.clone())
+                            });
+                        tasks.push(self.toast(toast));
+                    }
+                    Operation::Create { output, .. } => {
+                        tasks.push(self.toast(widget::Toast::new(operation.completed_text())));
+                        tasks.push(self.open_archive(output.clone()));
+                    }
+                    _ => {
+                        tasks.push(self.toast(widget::Toast::new(operation.completed_text())));
+                    }
+                }
+            }
+            Err(sevenzip::Error::PasswordRequired | sevenzip::Error::WrongPassword)
+                if !matches!(operation, Operation::Create { .. }) =>
+            {
+                let wrong = operation_has_password(&operation);
+                tasks.push(self.push_dialog(DialogPage::Password {
+                    operation: Box::new(operation),
+                    password: String::new(),
+                    hidden: true,
+                    wrong,
+                }));
+            }
+            Err(sevenzip::Error::Cancelled) => {
+                tasks.push(self.toast(widget::Toast::new(fl!("cancelled"))));
+            }
+            Err(err) => {
+                let body = format!(
+                    "{}\n\n{err}",
+                    operation.pending_text().trim_end_matches('…')
+                );
+                tasks.push(self.error_dialog(body));
+            }
+        }
+
+        if self.exit_when_idle && self.pending.is_empty() && self.dialog_pages.is_empty() {
+            return cosmic::iced::exit();
+        }
+        Task::batch(tasks)
+    }
+
+    fn welcome_view(&self) -> Element<'_, Message> {
+        let cosmic_theme::Spacing {
+            space_xxs,
+            space_s,
+            space_m,
+            space_l,
+            ..
+        } = theme::spacing();
+
+        let mut column = widget::column::with_capacity(6)
+            .align_x(Alignment::Center)
+            .spacing(space_s)
+            .max_width(520.0);
+        column = column.push(icon::from_name(Self::APP_ID).size(128).icon());
+        column = column.push(widget::text::title1(fl!("welcome-title")));
+
+        if self.seven_zip.is_none() {
+            column = column.push(
+                widget::warning(fl!("seven-zip-missing-body"))
+                    .on_close(Message::ToggleContextPage(ContextPage::Settings)),
+            );
+        } else {
+            column = column.push(widget::text::body(fl!("welcome-body")));
+        }
+
+        column = column.push(
+            widget::row::with_children([
+                widget::button::suggested(fl!("open-archive"))
+                    .leading_icon(icon::from_name("folder-open-symbolic").size(16))
+                    .on_press(Message::Action(None, Action::OpenArchive))
+                    .into(),
+                widget::button::standard(fl!("new-archive"))
+                    .leading_icon(icon::from_name("list-add-symbolic").size(16))
+                    .on_press(Message::Action(None, Action::NewArchive))
+                    .into(),
+            ])
+            .spacing(space_s),
+        );
+
+        if !self.state.recent_archives.is_empty() {
+            let mut list = widget::list_column();
+            for (i, path) in self.state.recent_archives.iter().enumerate() {
+                let name = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                let location = path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                list = list.add(
+                    widget::button::custom(
+                        widget::row::with_children([
+                            widget::icon::icon(crate::mime_icon::mime_icon(
+                                crate::mime_icon::mime_for_name(&name),
+                                32,
+                            ))
+                            .size(32)
+                            .into(),
+                            widget::column::with_children([
+                                widget::text::body(name).into(),
+                                widget::text::caption(location).into(),
+                            ])
+                            .width(Length::Fill)
+                            .into(),
+                        ])
+                        .spacing(space_s)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([space_xxs, space_s])
+                    .class(theme::Button::MenuItem)
+                    .on_press(Message::Action(None, Action::OpenRecent(i))),
+                );
+            }
+            column =
+                column.push(widget::space::vertical().height(Length::Fixed(f32::from(space_m))));
+            column = column.push(
+                widget::row::with_children([
+                    widget::text::heading(fl!("recent-archives")).into(),
+                    widget::space::horizontal().into(),
+                    widget::button::link(fl!("clear-recents"))
+                        .on_press(Message::Action(None, Action::ClearRecents))
+                        .into(),
+                ])
+                .align_y(Alignment::Center),
+            );
+            column = column.push(list);
+        }
+
+        widget::scrollable(
+            widget::container(column)
+                .width(Length::Fill)
+                .padding(space_l)
+                .align_x(Alignment::Center),
+        )
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn details(&self) -> Element<'_, Message> {
+        let yes_no = |value: bool| if value { fl!("yes") } else { fl!("no") };
+        let mut sections = Vec::new();
+
+        let Some((_, tab)) = self.tab(None) else {
+            return widget::text::body(fl!("no-files-selected")).into();
+        };
+        let Some(listing) = &tab.listing else {
+            return widget::text::body(fl!("loading-archive")).into();
+        };
+
+        let selected: Vec<&tab::Item> = tab.selected().collect();
+        match &selected[..] {
+            [] => {}
+            [item] => {
+                let mut section = settings::section().title(item.name.clone());
+                section = section.add(settings::item(
+                    fl!("path"),
+                    widget::text::body(item.path.clone()),
+                ));
+                if item.is_dir {
+                    section = section.add(settings::item(
+                        fl!("contents"),
+                        widget::text::body(fl!("items", items = item.children)),
+                    ));
+                }
+                section = section.add(settings::item(
+                    fl!("size"),
+                    widget::text::body(format_size(item.size)),
+                ));
+                if let Some(entry) = item.entry.and_then(|i| listing.entries.get(i)) {
+                    if let Some(packed) = entry.packed_size.filter(|_| !item.is_dir) {
+                        section = section.add(settings::item(
+                            fl!("packed"),
+                            widget::text::body(format_size(packed)),
+                        ));
+                    }
+                    if let Some(modified) = &entry.modified {
+                        section = section.add(settings::item(
+                            fl!("modified"),
+                            widget::text::body(modified.clone()),
+                        ));
+                    }
+                    if let Some(method) = &entry.method {
+                        section = section.add(settings::item(
+                            fl!("method"),
+                            widget::text::body(method.clone()),
+                        ));
+                    }
+                    if let Some(crc) = &entry.crc {
+                        section = section
+                            .add(settings::item(fl!("crc"), widget::text::body(crc.clone())));
+                    }
+                    if !item.is_dir {
+                        section = section.add(settings::item(
+                            fl!("encrypted"),
+                            widget::text::body(yes_no(entry.encrypted)),
+                        ));
+                    }
+                    if let Some(comment) = &entry.comment {
+                        section = section.add(settings::item(
+                            fl!("item-comment"),
+                            widget::text::body(comment.clone()),
+                        ));
+                    }
+                }
+                sections.push(section.into());
+            }
+            items => {
+                let size: u64 = items.iter().map(|i| i.size).sum();
+                sections.push(
+                    settings::section()
+                        .title(fl!("selection"))
+                        .add(settings::item(
+                            fl!("contents"),
+                            widget::text::body(fl!("items", items = items.len())),
+                        ))
+                        .add(settings::item(
+                            fl!("size"),
+                            widget::text::body(format_size(size)),
+                        ))
+                        .into(),
+                );
+            }
+        }
+
+        let info = &listing.info;
+        let root = tab.tree.get("");
+        let unpacked = root.map_or(0, |r| r.size);
+        let files = root.map_or(0, |r| r.file_count);
+        let folders = tab.tree.dirs.len().saturating_sub(1);
+        let mut section = settings::section().title(fl!("archive"));
+        section = section.add(settings::item(
+            fl!("name"),
+            widget::text::body(tab.title.clone()),
+        ));
+        section = section.add(settings::item(
+            fl!("type"),
+            widget::text::body(listing.display_kind()),
+        ));
+        section = section.add(settings::item(
+            fl!("location"),
+            widget::text::body(
+                tab.path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            ),
+        ));
+        if let Some(physical) = info.physical_size {
+            section = section.add(settings::item(
+                fl!("archive-size"),
+                widget::text::body(format_size(physical)),
+            ));
+            if unpacked > 0 {
+                let ratio = physical as f64 / unpacked as f64 * 100.0;
+                section = section.add(settings::item(
+                    fl!("ratio"),
+                    widget::text::body(format!("{ratio:.1}%")),
+                ));
+            }
+        }
+        section = section.add(settings::item(
+            fl!("contents-size"),
+            widget::text::body(format_size(unpacked)),
+        ));
+        section = section.add(settings::item(
+            fl!("files"),
+            widget::text::body(files.to_string()),
+        ));
+        section = section.add(settings::item(
+            fl!("folders"),
+            widget::text::body(folders.to_string()),
+        ));
+        if let Some(method) = &info.method {
+            section = section.add(settings::item(
+                fl!("method"),
+                widget::text::body(method.clone()),
+            ));
+        }
+        if let Some(solid) = info.solid {
+            section = section.add(settings::item(
+                fl!("solid"),
+                widget::text::body(yes_no(solid)),
+            ));
+        }
+        if let Some(volumes) = info.volumes {
+            section = section.add(settings::item(
+                fl!("volumes"),
+                widget::text::body(volumes.to_string()),
+            ));
+        }
+        let encrypted = tab.password.is_some() || listing.entries.iter().any(|e| e.encrypted);
+        section = section.add(settings::item(
+            fl!("encrypted"),
+            widget::text::body(yes_no(encrypted)),
+        ));
+        if let Some(comment) = &info.comment {
+            section = section.add(settings::item(
+                fl!("item-comment"),
+                widget::text::body(comment.clone()),
+            ));
+        }
+        if !listing.is_writable() {
+            section = section.add(settings::item(
+                fl!("read-only"),
+                widget::text::body(fl!("read-only-tooltip")),
+            ));
+        }
+        sections.push(section.into());
+
+        settings::view_column(sections).into()
+    }
+
+    fn settings(&self) -> Element<'_, Message> {
+        let theme_selected = match self.config.app_theme {
+            AppTheme::Dark => 1,
+            AppTheme::Light => 2,
+            AppTheme::System => 0,
+        };
+        let layout_selected = ExtractLayout::ALL
+            .iter()
+            .position(|l| *l == self.config.extract_layout);
+        let overwrite_selected = OverwriteMode::ALL
+            .iter()
+            .position(|o| *o == self.config.overwrite);
+        let format_selected = ArchiveFormat::ALL
+            .iter()
+            .position(|f| *f == self.config.default_format);
+        let level_selected = CompressionLevel::ALL
+            .iter()
+            .position(|l| *l == self.config.compression_level);
+
+        let backend_status = match (&self.seven_zip, &self.seven_zip_version) {
+            (Some(bin), Some(version)) => format!("{version}\n{}", bin.display()),
+            (Some(bin), None) => bin.display().to_string(),
+            (None, _) => fl!("backend-not-found"),
+        };
+
+        settings::view_column(vec![
+            settings::section()
+                .title(fl!("appearance"))
+                .add(
+                    settings::item::builder(fl!("theme")).control(widget::dropdown(
+                        &self.app_themes,
+                        Some(theme_selected),
+                        |index| {
+                            Message::AppTheme(match index {
+                                1 => AppTheme::Dark,
+                                2 => AppTheme::Light,
+                                _ => AppTheme::System,
+                            })
+                        },
+                    )),
+                )
+                .into(),
+            settings::section()
+                .title(fl!("browsing"))
+                .add(
+                    settings::item::builder(fl!("single-click"))
+                        .toggler(self.config.single_click, Message::SetSingleClick),
+                )
+                .add(
+                    settings::item::builder(fl!("folders-first"))
+                        .toggler(self.config.folders_first, |_| {
+                            Message::Action(None, Action::ToggleFoldersFirst)
+                        }),
+                )
+                .into(),
+            settings::section()
+                .title(fl!("extraction"))
+                .add(
+                    settings::item::builder(fl!("extract-layout")).control(widget::dropdown(
+                        &self.layout_labels,
+                        layout_selected,
+                        |index| Message::SetExtractLayout(ExtractLayout::ALL[index]),
+                    )),
+                )
+                .add(
+                    settings::item::builder(fl!("existing-items")).control(widget::dropdown(
+                        &self.overwrite_labels,
+                        overwrite_selected,
+                        |index| Message::SetOverwrite(OverwriteMode::ALL[index]),
+                    )),
+                )
+                .add(settings::item::builder(fl!("open-folder-after")).toggler(
+                    self.config.open_folder_after_extract,
+                    Message::SetOpenFolderAfterExtract,
+                ))
+                .into(),
+            settings::section()
+                .title(fl!("new-archives"))
+                .add(
+                    settings::item::builder(fl!("default-format")).control(widget::dropdown(
+                        &ArchiveFormat::ALL,
+                        format_selected,
+                        |index| Message::SetDefaultFormat(ArchiveFormat::ALL[index]),
+                    )),
+                )
+                .add(
+                    settings::item::builder(fl!("default-level")).control(widget::dropdown(
+                        &self.level_labels,
+                        level_selected,
+                        |index| Message::SetCompressionLevel(CompressionLevel::ALL[index]),
+                    )),
+                )
+                .into(),
+            settings::section()
+                .title(fl!("backend"))
+                .add(
+                    widget::column::with_children([
+                        widget::text::body(fl!("backend-binary")).into(),
+                        widget::text_input(
+                            fl!("backend-binary-placeholder"),
+                            &self.config.seven_zip_path,
+                        )
+                        .on_input(Message::SetSevenZipPath)
+                        .into(),
+                        widget::text::caption(backend_status).into(),
+                    ])
+                    .spacing(theme::spacing().space_xxs),
+                )
+                .into(),
+        ])
+        .into()
+    }
+
+    fn new_archive_dialog_view<'a>(&'a self, page: &'a NewArchive) -> widget::Dialog<'a, Message> {
+        let cosmic_theme::Spacing {
+            space_xxs, space_s, ..
+        } = theme::spacing();
+
+        let problem = page.problem();
+        let complete = problem.is_none().then_some(Message::DialogComplete);
+        let update = move |f: &dyn Fn(&mut NewArchive)| {
+            let mut page = page.clone();
+            f(&mut page);
+            Message::DialogUpdate(DialogPage::NewArchive(page))
+        };
+
+        let mut dialog = widget::dialog()
+            .title(fl!("create-archive"))
+            .icon(icon::from_name(Self::APP_ID).size(64))
+            .primary_action(
+                widget::button::suggested(fl!("create")).on_press_maybe(complete.clone()),
+            )
+            .secondary_action(
+                widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+            );
+        if let Some(problem) = problem.filter(|p| !p.is_empty()) {
+            dialog = dialog.tertiary_action(widget::text::body(problem));
+        }
+
+        // Contents
+        let contents_text = match &page.sources[..] {
+            [] => fl!("no-files-selected"),
+            sources => {
+                let names: Vec<String> = sources
+                    .iter()
+                    .take(3)
+                    .map(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let mut text = format!(
+                    "{} — {}",
+                    fl!("items", items = sources.len()),
+                    names.join(", ")
+                );
+                if sources.len() > 3 {
+                    text.push('…');
+                }
+                text
+            }
+        };
+        dialog = dialog.control(
+            widget::column::with_children([
+                widget::text::heading(fl!("contents")).into(),
+                widget::text::body(contents_text).into(),
+                widget::row::with_children([
+                    widget::button::standard(fl!("add-more"))
+                        .leading_icon(icon::from_name("list-add-symbolic").size(16))
+                        .on_press(Message::ChooseFiles(Chooser::CompressSources, false))
+                        .into(),
+                    widget::button::standard(fl!("add-folders"))
+                        .leading_icon(icon::from_name("folder-new-symbolic").size(16))
+                        .on_press(Message::ChooseFiles(Chooser::CompressSources, true))
+                        .into(),
+                ])
+                .spacing(space_xxs)
+                .into(),
+            ])
+            .spacing(space_xxs),
+        );
+
+        // Name and format
+        let format_selected = ArchiveFormat::ALL.iter().position(|f| *f == page.format);
+        dialog = dialog.control(
+            widget::column::with_children([
+                widget::text::heading(fl!("file-name")).into(),
+                widget::row::with_children([
+                    widget::text_input("", page.name.as_str())
+                        .id(self.dialog_text_input.clone())
+                        .on_input(move |name| {
+                            update(&|p: &mut NewArchive| p.name.clone_from(&name))
+                        })
+                        .on_submit_maybe(complete.clone().map(|m| move |_| m.clone()))
+                        .into(),
+                    Element::from(widget::dropdown(
+                        &ArchiveFormat::ALL,
+                        format_selected,
+                        |i| i,
+                    ))
+                    .map(move |index| {
+                        update(&|p: &mut NewArchive| p.format = ArchiveFormat::ALL[index])
+                    }),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(space_xxs)
+                .into(),
+            ])
+            .spacing(space_xxs),
+        );
+
+        // Location
+        dialog = dialog.control(
+            widget::column::with_children([
+                widget::text::heading(fl!("location")).into(),
+                widget::row::with_children([
+                    widget::text::body(page.dest.display().to_string())
+                        .width(Length::Fill)
+                        .into(),
+                    widget::button::standard(fl!("change"))
+                        .on_press(Message::ChooseFiles(Chooser::CompressLocation, true))
+                        .into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(space_xxs)
+                .into(),
+            ])
+            .spacing(space_xxs),
+        );
+
+        // Compression
+        if page.format.supports_level() {
+            let level_selected = CompressionLevel::ALL.iter().position(|l| *l == page.level);
+            dialog = dialog.control(
+                widget::column::with_children([
+                    widget::text::heading(fl!("compression")).into(),
+                    Element::from(widget::dropdown(&self.level_labels, level_selected, |i| i)).map(
+                        move |index| {
+                            update(&|p: &mut NewArchive| p.level = CompressionLevel::ALL[index])
+                        },
+                    ),
+                ])
+                .spacing(space_xxs),
+            );
+        }
+
+        // Password
+        if page.format.supports_password() {
+            let mut column = widget::column::with_capacity(3).spacing(space_xxs);
+            column = column.push(widget::text::heading(fl!("password-optional")));
+            column = column.push(
+                widget::secure_input(
+                    "",
+                    page.password.as_str(),
+                    Some(update(&|p: &mut NewArchive| {
+                        p.password_hidden = !p.password_hidden
+                    })),
+                    page.password_hidden,
+                )
+                .on_input(move |password| {
+                    update(&|p: &mut NewArchive| p.password.clone_from(&password))
+                }),
+            );
+            if page.format.supports_encrypted_names() && !page.password.is_empty() {
+                column = column.push(
+                    widget::checkbox(page.encrypt_names)
+                        .label(fl!("encrypt-names"))
+                        .on_toggle(move |checked| {
+                            update(&|p: &mut NewArchive| p.encrypt_names = checked)
+                        }),
+                );
+            }
+            dialog = dialog.control(column);
+        }
+
+        dialog.control(widget::space::vertical().height(Length::Fixed(f32::from(space_s))))
+    }
+}
+
+fn operation_has_password(operation: &Operation) -> bool {
+    match operation {
+        Operation::Extract { password, .. }
+        | Operation::Open { password, .. }
+        | Operation::Add { password, .. }
+        | Operation::Delete { password, .. }
+        | Operation::Rename { password, .. }
+        | Operation::Test { password, .. }
+        | Operation::Create { password, .. } => password.is_some(),
+    }
+}
+
+/// Implement [`Application`] to integrate with COSMIC.
+impl Application for App {
+    /// Default async executor to use with the app.
+    type Executor = executor::Default;
+
+    /// Argument received
+    type Flags = Flags;
+
+    /// Message type specific to our [`App`].
+    type Message = Message;
+
+    /// The unique application ID to supply to the window manager.
+    const APP_ID: &'static str = "io.github.KemonoElite.ArchiveUtility";
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    /// Creates the application, and optionally emits command on initialize.
+    fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
+        core.window.context_is_overlay = false;
+        core.window.show_context = flags.config.show_details;
+
+        let about = About::default()
+            .name(fl!("app-name"))
+            .icon(icon::from_name(Self::APP_ID))
+            .version(env!("CARGO_PKG_VERSION"))
+            .comments(fl!("comment"))
+            .license("GPL-3.0-only")
+            .license_url("https://spdx.org/licenses/GPL-3.0-only")
+            .links([
+                (fl!("repository"), env!("CARGO_PKG_REPOSITORY")),
+                (
+                    fl!("support"),
+                    concat!(env!("CARGO_PKG_REPOSITORY"), "/issues"),
+                ),
+            ]);
+
+        let seven_zip = sevenzip::find_binary(&flags.config.seven_zip_path);
+        let mut app = Self {
+            core,
+            about,
+            config_handler: flags.config_handler,
+            config: flags.config,
+            state_handler: flags.state_handler,
+            state: flags.state,
+            key_binds: key_binds(),
+            modifiers: Modifiers::empty(),
+            tab_model: segmented_button::ModelBuilder::default().build(),
+            context_page: ContextPage::Details,
+            dialog_pages: VecDeque::new(),
+            dialog_text_input: widget::Id::new("Dialog Text Input"),
+            search_id: widget::Id::new("Archive Search"),
+            search_active: false,
+            toasts: widget::toaster::Toasts::new(Message::CloseToast),
+            seven_zip,
+            seven_zip_version: None,
+            pending: BTreeMap::new(),
+            next_operation: 0,
+            exit_when_idle: false,
+            app_themes: vec![fl!("match-desktop"), fl!("dark"), fl!("light")],
+            layout_labels: ExtractLayout::ALL.iter().map(|l| l.label()).collect(),
+            overwrite_labels: OverwriteMode::ALL.iter().map(|o| o.label()).collect(),
+            level_labels: CompressionLevel::ALL.iter().map(|l| l.label()).collect(),
+        };
+
+        let mut tasks = vec![app.detect_seven_zip(), app.update_title()];
+        for archive in flags.archives {
+            tasks.push(app.open_archive(archive));
+        }
+        if !flags.extract_here.is_empty() {
+            app.exit_when_idle = true;
+            for archive in flags.extract_here {
+                let archive = std::fs::canonicalize(&archive).unwrap_or(archive);
+                let dest = archive
+                    .parent()
+                    .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+                let tarball = {
+                    let name = archive.to_string_lossy().to_ascii_lowercase();
+                    [
+                        ".tar.gz",
+                        ".tgz",
+                        ".tar.xz",
+                        ".txz",
+                        ".tar.bz2",
+                        ".tbz2",
+                        ".tbz",
+                        ".tar.zst",
+                        ".tzst",
+                        ".tar.lzma",
+                    ]
+                    .iter()
+                    .any(|ext| name.ends_with(ext))
+                };
+                let operation = Operation::Extract {
+                    archive,
+                    password: None,
+                    tarball,
+                    entries: Vec::new(),
+                    strip_prefix: String::new(),
+                    dest,
+                    layout: app.config.extract_layout,
+                    overwrite: app.config.overwrite,
+                };
+                tasks.push(app.operation(operation));
+            }
+        }
+        if !flags.compress.is_empty() {
+            let sources = flags
+                .compress
+                .into_iter()
+                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+                .collect();
+            tasks.push(app.new_archive_dialog(sources));
+        }
+
+        (app, Task::batch(tasks))
+    }
+
+    fn on_app_exit(&mut self) -> Option<Message> {
+        for (_, controller) in self.pending.values() {
+            controller.cancel();
+        }
+        None
+    }
+
+    fn on_context_drawer(&mut self) -> Task<Self::Message> {
+        if self.context_page == ContextPage::Details {
+            config_set!(self, show_details, self.core.window.show_context);
+        }
+        Task::none()
+    }
+
+    fn on_escape(&mut self) -> Task<Self::Message> {
+        if !self.dialog_pages.is_empty() {
+            return self.update(Message::DialogCancel);
+        }
+        if self.core.window.show_context && self.context_page != ContextPage::Details {
+            self.core.window.show_context = false;
+            return Task::none();
+        }
+        if self.search_active {
+            return self.update(Message::SearchClear);
+        }
+        self.tab_message(None, tab::Message::Click(None))
+    }
+
+    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
+        match message {
+            Message::Action(entity_opt, action) => return self.handle_action(entity_opt, action),
+            Message::AppTheme(app_theme) => {
+                config_set!(self, app_theme, app_theme);
+                return cosmic::command::set_theme(self.config.app_theme.theme());
+            }
+            Message::ChooseFiles(chooser, folders) => {
+                let title = match (chooser, folders) {
+                    (Chooser::CompressLocation, _) => fl!("choose-location"),
+                    (_, true) => fl!("choose-folders-to-compress"),
+                    (_, false) => fl!("choose-files-to-compress"),
+                };
+                let multiple = chooser != Chooser::CompressLocation;
+                return file_chooser(chooser, folders, multiple, title);
+            }
+            Message::Chosen(chooser, paths) => match chooser {
+                Chooser::OpenArchives => {
+                    return Task::batch(
+                        paths
+                            .into_iter()
+                            .map(|p| self.open_archive(p))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                Chooser::AddTo(entity) => {
+                    if let Some(tab) = self.tab_model.data::<Tab>(entity)
+                        && !paths.is_empty()
+                    {
+                        let operation = Operation::Add {
+                            archive: tab.path.clone(),
+                            password: tab.password.clone(),
+                            sources: paths,
+                            target_dir: tab.cwd.clone(),
+                        };
+                        return self.operation(operation);
+                    }
+                }
+                Chooser::ExtractTo(entity) => {
+                    if let Some(dest) = paths.into_iter().next() {
+                        return self.extract(entity, dest);
+                    }
+                }
+                Chooser::CompressSources => {
+                    if let Some(DialogPage::NewArchive(page)) = self.dialog_pages.front_mut() {
+                        for path in paths {
+                            if !page.sources.contains(&path) {
+                                page.sources.push(path);
+                            }
+                        }
+                        if page.name.is_empty()
+                            && let [single] = &page.sources[..]
+                        {
+                            page.name = single
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                        }
+                    }
+                }
+                Chooser::CompressLocation => {
+                    if let Some(DialogPage::NewArchive(page)) = self.dialog_pages.front_mut()
+                        && let Some(dest) = paths.into_iter().next()
+                    {
+                        page.dest = dest;
+                    }
+                }
+            },
+            Message::ChooserFailed(err) => {
+                log::warn!("file chooser failed: {err}");
+                return self.error_dialog(err);
+            }
+            Message::CloseToast(id) => self.toasts.remove(id),
+            Message::Config(config) => {
+                if config != self.config {
+                    log::info!("update config");
+                    let seven_zip_changed = config.seven_zip_path != self.config.seven_zip_path;
+                    self.config = config;
+                    self.apply_tab_options();
+                    let mut tasks = vec![cosmic::command::set_theme(self.config.app_theme.theme())];
+                    if seven_zip_changed {
+                        tasks.push(self.detect_seven_zip());
+                    }
+                    return Task::batch(tasks);
+                }
+            }
+            Message::DialogCancel => {
+                self.dialog_pages.pop_front();
+                if self.exit_when_idle && self.pending.is_empty() && self.dialog_pages.is_empty() {
+                    return cosmic::iced::exit();
+                }
+            }
+            Message::DialogComplete => {
+                let Some(page) = self.dialog_pages.pop_front() else {
+                    return Task::none();
+                };
+                match page {
+                    DialogPage::NewArchive(page) => {
+                        if page.problem().is_none() {
+                            let password = Some(page.password.clone())
+                                .filter(|p| !p.is_empty() && page.format.supports_password());
+                            let operation = Operation::Create {
+                                output: page.output(),
+                                sources: page.sources,
+                                format: page.format,
+                                level: page.level,
+                                password,
+                                encrypt_names: page.encrypt_names,
+                            };
+                            return self.operation(operation);
+                        }
+                    }
+                    DialogPage::Rename { entity, from, name } => {
+                        if let Some(tab) = self.tab_model.data::<Tab>(entity)
+                            && let Some(listing) = &tab.listing
+                        {
+                            let to = join(parent(&from), name.trim());
+                            let pairs = tab.tree.rename_pairs(&listing.entries, &from, &to);
+                            if !pairs.is_empty() {
+                                let operation = Operation::Rename {
+                                    archive: tab.path.clone(),
+                                    password: tab.password.clone(),
+                                    pairs,
+                                };
+                                return self.operation(operation);
+                            }
+                        }
+                    }
+                    DialogPage::Delete { entity, .. } => {
+                        if let Some(tab) = self.tab_model.data::<Tab>(entity) {
+                            let entries = tab.selected_command_paths();
+                            if !entries.is_empty() {
+                                let operation = Operation::Delete {
+                                    archive: tab.path.clone(),
+                                    password: tab.password.clone(),
+                                    entries,
+                                };
+                                return self.operation(operation);
+                            }
+                        }
+                    }
+                    DialogPage::Password {
+                        operation,
+                        password,
+                        ..
+                    } => {
+                        if !password.is_empty() {
+                            // Remember the password for every tab showing this archive
+                            let archive = operation.archive().to_path_buf();
+                            let entities: Vec<Entity> = self.tab_model.iter().collect();
+                            for entity in entities {
+                                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                                    && tab.path == archive
+                                {
+                                    tab.password = Some(password.clone());
+                                }
+                            }
+                            return self.operation(operation.with_password(password));
+                        }
+                    }
+                    DialogPage::Error { .. } => {}
+                }
+                if self.exit_when_idle && self.pending.is_empty() && self.dialog_pages.is_empty() {
+                    return cosmic::iced::exit();
+                }
+            }
+            Message::DialogUpdate(page) => {
+                if let Some(front) = self.dialog_pages.front_mut() {
+                    *front = page;
+                }
+            }
+            Message::Dropped(paths) => {
+                if paths.is_empty() || !self.dialog_pages.is_empty() {
+                    return Task::none();
+                }
+                // Into an open archive that can be changed, otherwise open them as archives
+                if let Some((entity, tab)) = self.tab(None)
+                    && tab.is_writable()
+                {
+                    return self.update(Message::Chosen(Chooser::AddTo(entity), paths));
+                }
+                return Task::batch(
+                    paths
+                        .into_iter()
+                        .map(|p| self.open_archive(p))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Message::Key(modifiers, key, physical) => {
+                if !self.dialog_pages.is_empty() {
+                    return Task::none();
+                }
+                for (key_bind, action) in &self.key_binds {
+                    if key_bind.matches(modifiers, &key, Some(&physical)) {
+                        return self.handle_action(None, *action);
+                    }
+                }
+            }
+            Message::LaunchUrl(url) => {
+                if let Err(err) = open::that_detached(&url) {
+                    log::warn!("failed to open {url:?}: {err}");
+                }
+            }
+            Message::Listed(entity, path, result) => {
+                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                    && tab.path == path
+                {
+                    tab.set_listing(result);
+                    let focus_password = matches!(tab.status, tab::Status::Locked { .. });
+                    let password_id = tab.password_id.clone();
+                    let mut tasks = vec![self.update_title()];
+                    if focus_password {
+                        tasks.push(widget::text_input::focus(password_id));
+                    }
+                    return Task::batch(tasks);
+                }
+            }
+            Message::ModifiersChanged(modifiers) => self.modifiers = modifiers,
+            Message::None | Message::OperationTick => {}
+            Message::OpenPath(path) => open_path(&path),
+            Message::OperationCancelAll => {
+                for (_, controller) in self.pending.values() {
+                    controller.cancel();
+                }
+            }
+            Message::OperationComplete(id, result) => return self.operation_complete(id, result),
+            Message::SearchClear => {
+                self.search_active = false;
+                let entity = self.tab_model.active();
+                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                    tab.set_search(String::new());
+                }
+                return self.update_title();
+            }
+            Message::SearchInput(input) => {
+                let entity = self.tab_model.active();
+                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                    tab.set_search(input);
+                }
+                return self.update_title();
+            }
+            Message::SetCompressionLevel(level) => config_set!(self, compression_level, level),
+            Message::SetDefaultFormat(format) => config_set!(self, default_format, format),
+            Message::SetExtractLayout(layout) => config_set!(self, extract_layout, layout),
+            Message::SetOpenFolderAfterExtract(open) => {
+                config_set!(self, open_folder_after_extract, open);
+            }
+            Message::SetOverwrite(mode) => config_set!(self, overwrite, mode),
+            Message::SetSevenZipPath(path) => {
+                config_set!(self, seven_zip_path, path);
+                return self.detect_seven_zip();
+            }
+            Message::SetSingleClick(single_click) => {
+                config_set!(self, single_click, single_click);
+                self.apply_tab_options();
+            }
+            Message::SevenZipDetected(bin, version) => {
+                let found_now = self.seven_zip.is_none() && bin.is_some();
+                self.seven_zip = bin;
+                self.seven_zip_version = version;
+                if found_now {
+                    // Tabs that failed for lack of 7-Zip can load now
+                    let entities: Vec<Entity> = self.tab_model.iter().collect();
+                    return Task::batch(
+                        entities
+                            .into_iter()
+                            .map(|e| self.load_tab(e))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            Message::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Surface(action));
+            }
+            Message::SystemThemeModeChange => {
+                return cosmic::command::set_theme(self.config.app_theme.theme());
+            }
+            Message::TabActivate(entity) => {
+                self.tab_model.activate(entity);
+                let mut tasks = vec![self.update_title()];
+                if let Some(tab) = self.tab_model.data::<Tab>(entity) {
+                    self.search_active = !tab.search.is_empty();
+                    if matches!(tab.status, tab::Status::Locked { .. }) {
+                        tasks.push(widget::text_input::focus(tab.password_id.clone()));
+                    }
+                }
+                return Task::batch(tasks);
+            }
+            Message::TabClose(entity_opt) => {
+                let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+                if self.tab_model.data::<Tab>(entity).is_some() {
+                    let position = self.tab_model.position(entity).unwrap_or(0);
+                    self.tab_model.remove(entity);
+                    let next = position.saturating_sub(1);
+                    if let Some(next) = self.tab_model.entity_at(next) {
+                        self.tab_model.activate(next);
+                    }
+                    self.search_active = false;
+                    return self.update_title();
+                }
+            }
+            Message::TabMessage(entity_opt, message) => {
+                return self.tab_message(entity_opt, message);
+            }
+            Message::ToggleContextPage(page) => {
+                if self.context_page == page {
+                    self.core.window.show_context = !self.core.window.show_context;
+                } else {
+                    self.context_page = page;
+                    self.core.window.show_context = true;
+                }
+                if page == ContextPage::Details {
+                    config_set!(self, show_details, self.core.window.show_context);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
+        if !self.core.window.show_context {
+            return None;
+        }
+        // Details describe the open archive, the welcome page has none
+        if self.context_page == ContextPage::Details && self.tab(None).is_none() {
+            return None;
+        }
+
+        Some(match self.context_page {
+            ContextPage::About => context_drawer::about(
+                &self.about,
+                |url| Message::LaunchUrl(url.to_string()),
+                Message::ToggleContextPage(ContextPage::About),
+            ),
+            ContextPage::Details => context_drawer::context_drawer(
+                self.details(),
+                Message::ToggleContextPage(ContextPage::Details),
+            )
+            .title(fl!("details")),
+            ContextPage::Settings => context_drawer::context_drawer(
+                self.settings(),
+                Message::ToggleContextPage(ContextPage::Settings),
+            )
+            .title(fl!("settings")),
+        })
+    }
+
+    fn dialog(&self) -> Option<Element<'_, Message>> {
+        let page = self.dialog_pages.front()?;
+        let cosmic_theme::Spacing { space_xxs, .. } = theme::spacing();
+
+        let dialog = match page {
+            DialogPage::NewArchive(new_archive) => self.new_archive_dialog_view(new_archive),
+            DialogPage::Rename { entity, from, name } => {
+                let trimmed = name.trim();
+                let exists = self.tab_model.data::<Tab>(*entity).is_some_and(|tab| {
+                    let to = join(parent(from), trimmed);
+                    to != *from
+                        && (tab.tree.is_dir(&to)
+                            || tab
+                                .listing
+                                .as_ref()
+                                .is_some_and(|l| l.entries.iter().any(|e| e.path == to)))
+                });
+                let problem = if trimmed.is_empty() || trimmed == file_name(from) {
+                    Some(String::new())
+                } else if trimmed == "." || trimmed == ".." {
+                    Some(fl!("name-invalid", filename = trimmed))
+                } else if trimmed.contains('/') {
+                    Some(fl!("name-no-slashes"))
+                } else if exists {
+                    Some(fl!("item-already-exists"))
+                } else {
+                    None
+                };
+                let complete = problem.is_none().then_some(Message::DialogComplete);
+                let mut dialog = widget::dialog()
+                    .title(fl!("rename-item", name = file_name(from)))
+                    .primary_action(
+                        widget::button::suggested(fl!("rename-button"))
+                            .on_press_maybe(complete.clone()),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+                    .control(
+                        widget::column::with_children([
+                            widget::text::body(fl!("new-name")).into(),
+                            widget::text_input("", name.as_str())
+                                .id(self.dialog_text_input.clone())
+                                .on_input(move |name| {
+                                    Message::DialogUpdate(DialogPage::Rename {
+                                        entity: *entity,
+                                        from: from.clone(),
+                                        name,
+                                    })
+                                })
+                                .on_submit_maybe(complete.map(|m| move |_| m.clone()))
+                                .into(),
+                        ])
+                        .spacing(space_xxs),
+                    );
+                if let Some(problem) = problem.filter(|p| !p.is_empty()) {
+                    dialog = dialog.tertiary_action(widget::text::body(problem));
+                }
+                dialog
+            }
+            DialogPage::Delete { entity, paths } => {
+                let name = self
+                    .tab_model
+                    .data::<Tab>(*entity)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default();
+                widget::dialog()
+                    .title(fl!("delete-items", items = paths.len()))
+                    .icon(icon::from_name("dialog-warning").size(64))
+                    .body(fl!("delete-items-body", items = paths.len(), name = name))
+                    .primary_action(
+                        widget::button::destructive(fl!("delete-button"))
+                            .on_press(Message::DialogComplete),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+            }
+            DialogPage::Password {
+                operation,
+                password,
+                hidden,
+                wrong,
+            } => {
+                let name = operation
+                    .archive()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let complete = (!password.is_empty()).then_some(Message::DialogComplete);
+                let mut controls = widget::column::with_capacity(2).spacing(space_xxs);
+                controls = controls.push(
+                    widget::secure_input(
+                        fl!("password"),
+                        password.as_str(),
+                        Some(Message::DialogUpdate(DialogPage::Password {
+                            operation: operation.clone(),
+                            password: password.clone(),
+                            hidden: !*hidden,
+                            wrong: *wrong,
+                        })),
+                        *hidden,
+                    )
+                    .id(self.dialog_text_input.clone())
+                    .on_input(move |password| {
+                        Message::DialogUpdate(DialogPage::Password {
+                            operation: operation.clone(),
+                            password,
+                            hidden: *hidden,
+                            wrong: *wrong,
+                        })
+                    })
+                    .on_submit_maybe(complete.clone().map(|m| move |_| m.clone())),
+                );
+                if *wrong {
+                    controls = controls.push(widget::text::body(fl!("wrong-password")));
+                }
+                widget::dialog()
+                    .title(fl!("password-required"))
+                    .icon(icon::from_name("dialog-password").size(64))
+                    .body(fl!("password-required-body", name = name))
+                    .control(controls)
+                    .primary_action(
+                        widget::button::suggested(fl!("unlock")).on_press_maybe(complete),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+            }
+            DialogPage::Error { title, body } => widget::dialog()
+                .title(title.clone())
+                .icon(icon::from_name("dialog-error").size(64))
+                .body(body.clone())
+                .primary_action(
+                    widget::button::standard(fl!("close")).on_press(Message::DialogCancel),
+                ),
+        };
+
+        Some(dialog.into())
+    }
+
+    fn footer(&self) -> Option<Element<'_, Message>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let cosmic_theme::Spacing {
+            space_xxs,
+            space_xs,
+            ..
+        } = theme::spacing();
+
+        let count = self.pending.len();
+        let progress: f32 = self
+            .pending
+            .values()
+            .map(|(_, controller)| controller.progress())
+            .sum::<f32>()
+            / count as f32;
+        let title = match self.pending.values().next() {
+            Some((operation, controller)) if count == 1 => {
+                let current = controller.current();
+                if current.is_empty() {
+                    operation.pending_text()
+                } else {
+                    format!("{} {current}", operation.pending_text())
+                }
+            }
+            _ => fl!(
+                "operations-running",
+                running = count,
+                percent = ((progress * 100.0) as i32)
+            ),
+        };
+
+        let container = widget::layer_container(widget::column::with_children([
+            widget::row::with_children([
+                widget::determinate_linear(progress)
+                    .width(Length::Fill)
+                    .girth(Length::Fixed(4.0))
+                    .into(),
+                widget::tooltip(
+                    widget::button::icon(icon::from_name("window-close-symbolic"))
+                        .on_press(Message::OperationCancelAll)
+                        .padding(8),
+                    widget::text::body(fl!("cancel")),
+                    widget::tooltip::Position::Top,
+                )
+                .into(),
+            ])
+            .align_y(Alignment::Center)
+            .into(),
+            widget::text::body(title).into(),
+        ]))
+        .padding([8, space_xs])
+        .layer(cosmic_theme::Layer::Primary);
+
+        Some(widget::container(container).padding([0, space_xxs]).into())
+    }
+
+    fn header_start(&self) -> Vec<Element<'_, Self::Message>> {
+        vec![menu::menu_bar(
+            &self.core,
+            self.tab_model.active_data::<Tab>(),
+            &self.config,
+            &self.key_binds,
+            &self.state.recent_archives,
+        )]
+    }
+
+    fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
+        let mut elements = Vec::with_capacity(3);
+        let Some(tab) = self.tab_model.active_data::<Tab>() else {
+            return elements;
+        };
+        if !tab.is_ready() {
+            return elements;
+        }
+
+        if self.search_active {
+            elements.push(
+                widget::text_input::search_input(fl!("search"), tab.search.as_str())
+                    .width(Length::Fixed(240.0))
+                    .id(self.search_id.clone())
+                    .on_clear(Message::SearchClear)
+                    .on_input(Message::SearchInput)
+                    .into(),
+            );
+        } else {
+            elements.push(
+                widget::tooltip(
+                    widget::button::icon(icon::from_name("system-search-symbolic"))
+                        .on_press(Message::Action(None, Action::SearchActivate))
+                        .padding(8),
+                    widget::text::body(fl!("search")),
+                    widget::tooltip::Position::Bottom,
+                )
+                .into(),
+            );
+        }
+
+        if tab.is_writable() {
+            elements.push(
+                widget::tooltip(
+                    widget::button::icon(icon::from_name("list-add-symbolic"))
+                        .on_press(Message::Action(None, Action::AddFiles))
+                        .padding(8),
+                    widget::text::body(fl!("add-files")),
+                    widget::tooltip::Position::Bottom,
+                )
+                .into(),
+            );
+        }
+
+        elements.push(
+            widget::button::suggested(fl!("extract"))
+                .leading_icon(icon::from_name("folder-download-symbolic").size(16))
+                .on_press(Message::Action(None, Action::ExtractTo))
+                .into(),
+        );
+
+        elements
+    }
+
+    /// Creates a view after each update.
+    fn view(&self) -> Element<'_, Self::Message> {
+        let cosmic_theme::Spacing {
+            space_xxs, space_s, ..
+        } = theme::spacing();
+
+        let mut column = widget::column::with_capacity(3);
+
+        if self.tab_model.len() > 1 {
+            column = column.push(
+                widget::container(
+                    widget::tab_bar::horizontal(&self.tab_model)
+                        .button_height(32)
+                        .button_spacing(space_xxs)
+                        .on_activate(Message::TabActivate)
+                        .on_close(|entity| Message::TabClose(Some(entity))),
+                )
+                .width(Length::Fill)
+                .padding([0, space_s]),
+            );
+        }
+
+        let entity = self.tab_model.active();
+        match self.tab_model.data::<Tab>(entity) {
+            Some(tab) => {
+                column = column.push(
+                    tab.view(&self.key_binds)
+                        .map(move |message| Message::TabMessage(Some(entity), message)),
+                );
+            }
+            None => column = column.push(self.welcome_view()),
+        }
+
+        // The toaster is added on top of an empty element to ensure that it does not override context menus
+        column = column.push(widget::toaster(&self.toasts, widget::space::horizontal()));
+
+        widget::DndDestination::for_data::<DroppedFiles>(column, |dropped, _action| {
+            Message::Dropped(dropped.map(|d| d.0).unwrap_or_default())
+        })
+        .into()
+    }
+
+    fn system_theme_update(
+        &mut self,
+        _keys: &[&'static str],
+        _new_theme: &cosmic::cosmic_theme::Theme,
+    ) -> Task<Self::Message> {
+        self.update(Message::SystemThemeModeChange)
+    }
+
+    fn subscription(&self) -> Subscription<Self::Message> {
+        let mut subscriptions = vec![
+            event::listen_with(|event, status, _window_id| match event {
+                Event::Keyboard(KeyEvent::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    ..
+                }) => match status {
+                    event::Status::Ignored => Some(Message::Key(modifiers, key, physical_key)),
+                    event::Status::Captured => None,
+                },
+                Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
+                    Some(Message::ModifiersChanged(modifiers))
+                }
+                _ => None,
+            }),
+            Config::subscription().map(|update| {
+                if !update.errors.is_empty() {
+                    log::info!(
+                        "errors loading config {:?}: {:?}",
+                        update.keys,
+                        update.errors
+                    );
+                }
+                Message::Config(update.config)
+            }),
+        ];
+
+        // Redraw the progress footer while 7-Zip is working
+        if !self.pending.is_empty() {
+            subscriptions.push(
+                cosmic::iced::time::every(Duration::from_millis(250))
+                    .map(|_| Message::OperationTick),
+            );
+        }
+
+        Subscription::batch(subscriptions)
+    }
+}

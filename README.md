@@ -1,0 +1,198 @@
+# Archive Utility
+
+An archive manager for the COSMIC™ desktop. It browses, extracts and creates archives
+with the official 7-Zip command line program (`7zz`), and its interface is built with
+[libcosmic](https://github.com/pop-os/libcosmic) (iced) the same way
+[COSMIC Files](https://github.com/pop-os/cosmic-files) is: header menu bar, tabs,
+context drawers, dialogs, toasts and a progress footer.
+
+![Browsing an archive with the details drawer open](res/screenshots/details.png)
+
+| Welcome | Create Archive |
+| --- | --- |
+| ![Welcome page](res/screenshots/welcome.png) | ![Create Archive dialog](res/screenshots/new-archive.png) |
+
+## Features
+
+- **Opens everything 7-Zip reads**: 7z, zip, rar, tar, iso, cab, wim, deb, rpm, jar, apk,
+  split volumes (`.001`, `.zip.001`) and more. `.tar.gz`, `.tar.xz` and `.tar.bz2` show
+  their real contents, not a single `.tar` file (`.tar.zst` too, when your 7-Zip build can
+  read Zstandard).
+- **Browse like a folder**: breadcrumbs, sortable Name / Size / Packed / Modified columns,
+  folders first, natural sorting (`file2` before `file10`), multi-select with Ctrl and Shift,
+  and a recursive search across the whole archive.
+- **Extract** the whole archive or the selection, to a folder of your choice or next to the
+  archive. "Create a folder when needed" avoids both clutter and needless nesting; existing
+  items can be kept (renamed), replaced or skipped.
+- **Open a file** straight from the archive with its default application (double-click).
+- **Edit** 7z, zip, tar and wim archives: add files or folders (into the folder you are
+  viewing), rename and delete items.
+- **Create** zip, 7z, tar, tar.gz, tar.xz and tar.bz2 archives with six compression levels,
+  optional AES-256 passwords and, for 7z, encrypted file names.
+- **Passwords**: locked archives show an unlock page; operations that need a password ask for
+  it and retry. The password is remembered for the tab.
+- **Drag and drop** files onto the window to add them to the open archive, or drop archives on
+  the welcome page to open them.
+- **Test integrity**, details drawer (type, method, solid, ratio, CRC, comments...), recent
+  archives, cancellable operations with live progress and the current file name.
+- **First-class COSMIC citizen**: cosmic-config settings that sync live, follows the system
+  theme, XDG portal file choosers, Fluent translations, desktop entry with archive MIME types,
+  AppStream metainfo.
+
+## Install on NixOS
+
+The flake provides a package, an overlay and a NixOS module.
+
+```nix
+{
+  inputs.cosmic-archive-utility = {
+    url = "github:KemonoElite/cosmic-archive-utility";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  outputs = { nixpkgs, cosmic-archive-utility, ... }: {
+    nixosConfigurations.BeastNixGaming = nixpkgs.lib.nixosSystem {
+      modules = [
+        cosmic-archive-utility.nixosModules.default
+        { programs.cosmic-archive-utility.enable = true; }
+      ];
+    };
+  };
+}
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `programs.cosmic-archive-utility.enable` | `false` | Install Archive Utility. |
+| `programs.cosmic-archive-utility.package` | this flake's package | Package to install. |
+| `programs.cosmic-archive-utility.rarSupport` | `false` | Use the 7-Zip build that extracts RAR (unfree, needs `nixpkgs.config.allowUnfree`). |
+| `programs.cosmic-archive-utility.setAsDefault` | `true` | Make it the default application for the archive types in its desktop entry. |
+
+The package bakes in the path of nixpkgs' `_7zz`, so `7zz` does not need to be in `$PATH`.
+
+Other commands: `nix run github:KemonoElite/cosmic-archive-utility`, `nix develop` for a
+shell with Rust, `just` and 7-Zip.
+
+## Build from source
+
+Requires Rust, [`just`](https://github.com/casey/just), and 7-Zip at runtime (`7zz`, or `7z`
+from p7zip as a fallback).
+
+```sh
+just              # cargo build --release
+sudo just install # binary, desktop entry, metainfo and icon under /usr
+just run          # run with debug logs
+just test         # unit tests, plus backend tests against a real 7-Zip
+just check        # clippy, pedantic
+```
+
+`just prefix=$HOME/.local install` installs for one user.
+
+## Usage
+
+```
+cosmic-archive-utility [ARCHIVE...]           open archives in tabs
+cosmic-archive-utility --compress FILE...     open the Create Archive dialog with FILE...
+cosmic-archive-utility --extract-here ARCHIVE...  extract next to each archive, then quit
+```
+
+Paths may also be `file://` URIs.
+
+### Keyboard shortcuts
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+O / Ctrl+N | Open archive / New archive |
+| Ctrl+E / Ctrl+Shift+E | Extract to… / Extract here |
+| Ctrl+Shift+A | Add files |
+| F2 / Delete | Rename / Delete |
+| Enter, Backspace, Alt+Up | Open item, go up |
+| Ctrl+F | Search the archive |
+| Ctrl+A | Select all |
+| Ctrl+I | Show details |
+| Ctrl+T | Test integrity |
+| F5 / Ctrl+R | Reload |
+| Ctrl+, | Settings |
+| Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+W | Next tab / Previous tab / Close tab |
+| Ctrl+Q | Quit |
+
+### Using it from COSMIC Files
+
+Archive Utility registers for archive MIME types, so it appears under **Open With** in
+COSMIC Files (and becomes the default with the NixOS module). To add right-click entries,
+add context actions to COSMIC Files' config file
+`~/.config/cosmic/com.system76.CosmicFiles/v1/context_actions`:
+
+```ron
+[
+    (
+        name: "Compress with Archive Utility…",
+        selection: Any,
+        steps: ["cosmic-archive-utility --compress %F"],
+    ),
+    (
+        name: "Extract Here with Archive Utility",
+        selection: Files,
+        steps: ["cosmic-archive-utility --extract-here %F"],
+    ),
+]
+```
+
+## Configuration
+
+Settings are stored with cosmic-config in
+`~/.config/cosmic/io.github.KemonoElite.ArchiveUtility/v1/` and can be changed in the
+Settings drawer: theme, single click, folders first, extraction layout, what to do with
+existing items, showing extracted files, default format and compression, and the 7-Zip
+program. The 7-Zip binary is looked up in this order: the Settings value,
+`$ARCHIVE_UTILITY_7ZZ`, the path baked in at build time (`ARCHIVE_UTILITY_7ZZ` when
+compiling), then `7zz` and `7z` in `$PATH`.
+
+Recent archives are kept as state in `~/.local/state/cosmic/io.github.KemonoElite.ArchiveUtility/`.
+
+## How the code is organised
+
+The layout follows COSMIC Files, so its conventions carry over.
+
+| File | Role | COSMIC Files counterpart |
+| --- | --- | --- |
+| `src/main.rs`, `src/lib.rs` | Logging, localization, command line, `cosmic::app::run` | same |
+| `src/app.rs` | `Application`: `Action`, `Message`, `DialogPage`, `ContextPage`, menus, drawers, dialogs, footer, subscriptions | `src/app.rs` |
+| `src/tab.rs` | One open archive: tree, folder, selection, sorting, list view, `tab::Message` / `tab::Command` | `src/tab.rs` |
+| `src/menu.rs` | Responsive menu bar and right-click menu | `src/menu.rs` |
+| `src/key_bind.rs` | Keyboard shortcuts | `src/key_bind.rs` |
+| `src/config.rs` | `Config` and `State` (`CosmicConfigEntry`) | `src/config.rs` |
+| `src/localize.rs`, `i18n/` | Fluent translations and the `fl!` macro | same |
+| `src/mime_icon.rs` | Icons from shared-mime-info | `src/mime_icon.rs` |
+| `src/dnd.rs` | Dropped `text/uri-list` | `src/clipboard.rs` |
+| `src/operation.rs` | Extract, open, create, add, delete, rename, test | `src/operation/` |
+| `src/sevenzip.rs` | Runs `7zz`: listing parser, progress parser, pipes, cancellation, errors | (new) |
+| `src/archive.rs` | Entries, folder tree, formats, naming helpers | (new) |
+| `build.rs`, `res/` | Desktop entry and metainfo through `xdgen`, icon | same |
+
+### How 7-Zip is driven
+
+- Every call runs with stdin closed and an explicit `-p` for reads, so 7-Zip can never hang
+  on a prompt. "Wrong password" and the break that follows a blocked prompt become
+  `PasswordRequired` / `WrongPassword`, which the UI turns into a password dialog.
+- Progress comes from `-bsp1` (or `-bsp2` on the producer of a pipe); the percentage and the
+  current file feed the footer.
+- Compressed tarballs are read and written through a pipe between two `7zz` processes
+  (`x -so … | l/x -si -ttar`, `a -ttar -so … | a -tgzip -si`).
+- Extraction goes to a hidden staging folder inside the destination, then results are moved
+  into place, so folder layout and conflicts are handled here rather than by 7-Zip prompts.
+- Adding into a sub folder mirrors that folder in a staging directory with symbolic links,
+  which 7-Zip follows.
+- Long path lists go through a UTF-8 list file (`@file`).
+- Cancelling kills the processes; a partly written new archive is removed. Edits are safe to
+  cancel because 7-Zip writes a temporary archive and swaps it in at the end.
+
+## Limitations
+
+- Formats other than 7z, zip, tar and wim are read-only (a 7-Zip limitation). Compressed
+  tarballs and split volumes are read-only too.
+- Dragging items out of the archive into a file manager is not implemented yet.
+
+## License
+
+GPL-3.0-only. See [LICENSE](LICENSE).

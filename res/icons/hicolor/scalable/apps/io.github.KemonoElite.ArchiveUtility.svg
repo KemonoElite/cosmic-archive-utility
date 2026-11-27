@@ -1,0 +1,32 @@
+<svg width="128" height="128" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+<rect x="14" y="38" width="100" height="80" rx="10" fill="#000000" fill-opacity="0.2"/>
+<rect x="14" y="34" width="100" height="80" rx="10" fill="url(#body)"/>
+<rect x="14" y="98" width="100" height="16" rx="8" fill="#000000" fill-opacity="0.06"/>
+<path d="M8 24C8 19.5817 11.5817 16 16 16H112C116.418 16 120 19.5817 120 24V36C120 40.4183 116.418 44 112 44H16C11.5817 44 8 40.4183 8 36V24Z" fill="url(#lid)"/>
+<path d="M8 36C8 40.4183 11.5817 44 16 44H112C116.418 44 120 40.4183 120 36V38C120 42.4183 116.418 46 112 46H16C11.5817 46 8 42.4183 8 38V36Z" fill="#000000" fill-opacity="0.12"/>
+<rect x="56" y="16" width="16" height="30" fill="#FFFFFF" fill-opacity="0.18"/>
+<rect x="56" y="46" width="16" height="68" fill="#000000" fill-opacity="0.08"/>
+<rect x="55" y="47.0" width="9" height="4" rx="2" fill="#8F5C12" fill-opacity="0.75"/>
+<rect x="64" y="53.5" width="9" height="4" rx="2" fill="#8F5C12" fill-opacity="0.75"/>
+<rect x="64" y="92.5" width="9" height="4" rx="2" fill="#8F5C12" fill-opacity="0.75"/>
+<rect x="55" y="99.0" width="9" height="4" rx="2" fill="#8F5C12" fill-opacity="0.75"/>
+<rect x="64" y="105.5" width="9" height="4" rx="2" fill="#8F5C12" fill-opacity="0.75"/>
+<rect x="53" y="58" width="22" height="32" rx="7" fill="#000000" fill-opacity="0.18"/>
+<rect x="53" y="55" width="22" height="32" rx="7" fill="url(#tab)"/>
+<rect x="59.5" y="69" width="9" height="12" rx="4.5" fill="#D98A2B"/>
+<rect x="58" y="48" width="12" height="10" rx="3" fill="#E9E9E9"/>
+<defs>
+<linearGradient id="body" x1="14" y1="34" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+<stop stop-color="#FFC765"/>
+<stop offset="1" stop-color="#E5922A"/>
+</linearGradient>
+<linearGradient id="lid" x1="8" y1="16" x2="120" y2="44" gradientUnits="userSpaceOnUse">
+<stop stop-color="#FFDC92"/>
+<stop offset="1" stop-color="#F6B04A"/>
+</linearGradient>
+<linearGradient id="tab" x1="53" y1="55" x2="75" y2="87" gradientUnits="userSpaceOnUse">
+<stop stop-color="#FFFFFF"/>
+<stop offset="1" stop-color="#E4E4E4"/>
+</linearGradient>
+</defs>
+</svg>
