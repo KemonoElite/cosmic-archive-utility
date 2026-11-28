@@ -191,6 +191,7 @@ pub enum Message {
     ),
     ModifiersChanged(Modifiers),
     Scanned(Entity, PathBuf, Result<Vec<FsEntry>, String>),
+    PasswordChecked(Entity, PathBuf, String, Result<(), sevenzip::Error>),
     None,
     OpenPath(PathBuf),
     OperationCancelAll,
@@ -457,7 +458,11 @@ impl App {
     fn insert_tab(&mut self, tab: Tab) -> Task<Message> {
         let entity = self.tab_model.insert().data(tab).closable().activate().id();
         self.sync_tab_header(entity);
-        Task::batch([self.load_tab(entity), self.update_title()])
+        Task::batch([
+            self.scroll_top(entity),
+            self.load_tab(entity),
+            self.update_title(),
+        ])
     }
 
     /// Updates a tab's label and icon after it moved between folders and archives.
@@ -531,7 +536,11 @@ impl App {
             tab.cwd = inner;
         }
         self.sync_tab_header(entity);
-        Task::batch([self.load_tab(entity), self.update_title()])
+        Task::batch([
+            self.scroll_top(entity),
+            self.load_tab(entity),
+            self.update_title(),
+        ])
     }
 
     fn load_tab(&mut self, entity: Entity) -> Task<Message> {
@@ -664,7 +673,7 @@ impl App {
         let Some(listing) = &tab.listing else {
             return Task::none();
         };
-        let entries = tab.selected_command_paths();
+        let entries = tab.selected_command_paths_with_volumes();
         let strip_prefix = if entries.is_empty() {
             String::new()
         } else {
@@ -709,6 +718,65 @@ impl App {
             target: OpenTarget::DefaultApp,
         };
         self.operation_with_password(operation, needs_password)
+    }
+
+    /// Deletes the files extracted to open them, such as inner archives. They can be
+    /// large, and the process may exit without dropping the tabs.
+    fn remove_temp_files(&mut self) {
+        let entities: Vec<Entity> = self.tab_model.iter().collect();
+        for entity in entities {
+            if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                && let Some(dir) = tab.temp_dir.take()
+            {
+                let _ = std::fs::remove_dir_all(dir.path());
+            }
+        }
+    }
+
+    fn exit(&mut self) -> Task<Message> {
+        self.remove_temp_files();
+        cosmic::iced::exit()
+    }
+
+    /// Scrolls a tab's list back to the top.
+    fn scroll_top(&self, entity: Entity) -> Task<Message> {
+        match self.tab_model.data::<Tab>(entity) {
+            Some(tab) => scrollable::scroll_to(
+                tab.scrollable_id.clone(),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            ),
+            None => Task::none(),
+        }
+    }
+
+    /// Checks a password typed in the unlock bar on the smallest encrypted file.
+    fn check_password(&mut self, entity: Entity, password: String) -> Task<Message> {
+        let Some(tab) = self.tab_model.data::<Tab>(entity) else {
+            return Task::none();
+        };
+        let Some(listing) = tab.listing.clone() else {
+            return Task::none();
+        };
+        let Some(entry) = listing
+            .entries
+            .iter()
+            .filter(|e| e.encrypted && !e.is_dir)
+            .min_by_key(|e| e.size)
+            .map(|e| e.raw_path.clone())
+        else {
+            return Task::none();
+        };
+        let Some(bin) = self.seven_zip.clone() else {
+            return self.error_dialog(fl!("seven-zip-missing-body"));
+        };
+        let archive = tab.path.clone();
+        cosmic::task::future(async move {
+            let result = sevenzip::check_password(&bin, &archive, &password, &entry).await;
+            Message::PasswordChecked(entity, archive, password, result)
+        })
     }
 
     /// Opens the archive at `path` inside the open archive, in the same tab.
@@ -874,7 +942,7 @@ impl App {
                     return self.open_archive(path);
                 }
             }
-            Action::Quit => return cosmic::iced::exit(),
+            Action::Quit => return self.exit(),
             Action::Reload => return self.load_tab(entity),
             Action::Rename => {
                 if let Some((_, tab)) = self.tab(Some(entity))
@@ -1064,6 +1132,9 @@ impl App {
                 tab::Command::OpenFile(path) => open_path(&path),
                 tab::Command::OpenArchiveTab(path) => tasks.push(self.open_archive(path)),
                 tab::Command::Navigate(path) => tasks.push(self.navigate(entity, path)),
+                tab::Command::CheckPassword(password) => {
+                    tasks.push(self.check_password(entity, password));
+                }
                 tab::Command::FocusLocation => {
                     tasks.push(widget::text_input::focus(location_id.clone()));
                     tasks.push(widget::text_input::select_all(location_id.clone()));
@@ -1124,6 +1195,7 @@ impl App {
                         {
                             tab.enter_nested(file, entered.clone(), temp_root.clone());
                             self.sync_tab_header(entity);
+                            tasks.push(self.scroll_top(entity));
                             tasks.push(self.load_tab(entity));
                             tasks.push(self.update_title());
                         }
@@ -1183,7 +1255,7 @@ impl App {
         }
 
         if self.exit_when_idle && self.pending.is_empty() && self.dialog_pages.is_empty() {
-            return cosmic::iced::exit();
+            return self.exit();
         }
         Task::batch(tasks)
     }
@@ -1978,6 +2050,7 @@ impl Application for App {
         for (_, controller) in self.pending.values() {
             controller.cancel();
         }
+        self.remove_temp_files();
         None
     }
 
@@ -2091,7 +2164,7 @@ impl Application for App {
             Message::DialogCancel => {
                 self.dialog_pages.pop_front();
                 if self.exit_when_idle && self.pending.is_empty() && self.dialog_pages.is_empty() {
-                    return cosmic::iced::exit();
+                    return self.exit();
                 }
             }
             Message::DialogComplete => {
@@ -2165,7 +2238,7 @@ impl Application for App {
                     DialogPage::Error { .. } => {}
                 }
                 if self.exit_when_idle && self.pending.is_empty() && self.dialog_pages.is_empty() {
-                    return cosmic::iced::exit();
+                    return self.exit();
                 }
             }
             Message::DialogUpdate(page) => {
@@ -2229,13 +2302,30 @@ impl Application for App {
                 }
             }
             Message::ModifiersChanged(modifiers) => self.modifiers = modifiers,
+            Message::PasswordChecked(entity, archive, password, result) => {
+                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                    && tab.path == archive
+                {
+                    match result {
+                        Ok(()) => tab.password_checked(password, true),
+                        Err(sevenzip::Error::WrongPassword | sevenzip::Error::PasswordRequired) => {
+                            tab.password_checked(password, false);
+                        }
+                        Err(err) => {
+                            tab.password_checked(password, false);
+                            return self.error_dialog(err.to_string());
+                        }
+                    }
+                }
+            }
             Message::Scanned(entity, dir, result) => {
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
                     && !tab.is_archive()
                     && tab.dir == dir
                 {
                     let ok = result.is_ok();
-                    tab.set_folder_entries(result);
+                    let scroll = tab.set_folder_entries(result);
+                    let scrollable_id = tab.scrollable_id.clone();
                     if ok && self.state.last_folder.as_ref() != Some(&dir) {
                         match &self.state_handler {
                             Some(handler) => {
@@ -2246,7 +2336,17 @@ impl Application for App {
                             None => self.state.last_folder = Some(dir),
                         }
                     }
-                    return self.update_title();
+                    let mut tasks = vec![self.update_title()];
+                    if let Some(tab::Command::ScrollTo(y)) = scroll {
+                        tasks.push(scrollable::scroll_to(
+                            scrollable_id,
+                            AbsoluteOffset {
+                                x: None,
+                                y: Some(y),
+                            },
+                        ));
+                    }
+                    return Task::batch(tasks);
                 }
             }
             Message::None | Message::OperationTick => {}
@@ -2270,7 +2370,7 @@ impl Application for App {
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
                     tab.set_search(input);
                 }
-                return self.update_title();
+                return Task::batch([self.scroll_top(entity), self.update_title()]);
             }
             Message::SetCompressionLevel(level) => config_set!(self, compression_level, level),
             Message::SetDefaultFormat(format) => config_set!(self, default_format, format),

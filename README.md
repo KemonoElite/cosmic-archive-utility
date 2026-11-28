@@ -27,7 +27,14 @@ context drawers, dialogs, toasts and a progress footer.
   (`Downloads › outer.rar › Season 1 › inner.part1.rar`) and Up goes back out. 7-Zip can
   only read an archive from a file, so only the inner archive's volumes are copied to a
   private temporary folder, never the whole outer archive, and the copy is deleted when you
-  leave it. Inner archives are read-only; extracting from them works as usual.
+  leave it (or quit). The copy lives in `~/.cache/cosmic-archive-utility`, not `/tmp`, because
+  inner archives can be many gigabytes. Inner archives are read-only; extracting from them
+  works as usual.
+- **Encrypted files** in an archive whose file list is readable (common with RAR): an unlock
+  bar above the list asks for the password and checks it before using it. Archives whose
+  file list is encrypted show a full unlock page instead.
+- **Split archives stay together**: extracting one volume of a set (`.rar` / `.r00…`,
+  `.part1.rar…`, `.7z.001…`) from inside an archive extracts every volume.
 - **Work on files in a folder**: select files and folders and press **Add** to put them in a
   new archive; select archives to **Extract**, **Extract Here** or **Test** them. Other files
   open with their default application, or with "Open as Archive".

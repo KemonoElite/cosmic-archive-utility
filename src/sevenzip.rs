@@ -510,6 +510,30 @@ async fn list_tarball(
     Ok(listing)
 }
 
+/// Checks `password` by testing one encrypted `entry` of the archive.
+pub async fn check_password(
+    bin: &Path,
+    archive: &Path,
+    password: &str,
+    entry: &str,
+) -> Result<(), Error> {
+    let main = Invocation::new(["t", "-bso0", "-bsp0", "-bse2", "-sccUTF-8", "-spd"])
+        .arg(password_arg(Some(password)))
+        .arg("--")
+        .arg(archive)
+        .arg(entry);
+    run(
+        bin,
+        None,
+        main,
+        ProgressFrom::None,
+        true,
+        &Controller::default(),
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Decompresses the outer stream of a tarball to stdout.
 pub fn tarball_producer(archive: &Path, password: Option<&str>, progress: bool) -> Invocation {
     Invocation::new(["x", "-so", "-sccUTF-8"])

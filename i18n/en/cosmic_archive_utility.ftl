@@ -244,3 +244,4 @@ add-to-archive = Add to Archive…
 open-as-archive = Open as Archive
 open-in-new-tab = Open in New Tab
 read-only-nested = Archives inside archives open read-only
+files-locked = The files in this archive are password protected.

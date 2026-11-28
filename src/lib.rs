@@ -88,6 +88,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     localize::localize();
+    folder::clean_cache();
 
     #[derive(PartialEq)]
     enum Mode { Open, Compress, ExtractHere }

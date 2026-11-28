@@ -52,6 +52,37 @@ pub fn scan(dir: &Path) -> Result<Vec<FsEntry>, String> {
     Ok(entries)
 }
 
+/// Private folder for files extracted so they can be opened, such as inner archives.
+pub fn cache_dir() -> std::io::Result<PathBuf> {
+    let dir = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cosmic-archive-utility");
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Removes what earlier runs left in the cache folder, if they did not exit cleanly.
+pub fn clean_cache() {
+    const STALE: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+    let Ok(dir) = cache_dir() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE);
+        if stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Extensions opened in the browser rather than handed to another application.
 const ARCHIVE_SUFFIXES: &[&str] = &[
     ".7z",

@@ -114,6 +114,8 @@ pub enum Message {
     Open,
     PasswordInput(String),
     PasswordSubmit,
+    /// Remember the password for an archive whose names are readable but files are not.
+    UnlockFiles,
     PasswordVisible,
     Retry,
     Scroll(Viewport),
@@ -141,6 +143,8 @@ pub enum Command {
     Reload,
     /// Focus the location bar and select its text.
     FocusLocation,
+    /// Check a password against the archive's encrypted files.
+    CheckPassword(String),
     ScrollTo(f32),
     Surface(cosmic::surface::Action<Message>),
 }
@@ -173,6 +177,10 @@ pub struct Tab {
     pub search: String,
     pub password_input: String,
     pub password_hidden: bool,
+    /// The password typed in the unlock bar was wrong.
+    pub unlock_error: bool,
+    /// A password typed in the unlock bar is being checked.
+    pub checking_password: bool,
     /// Private folder that files are extracted to so they can be opened.
     pub temp_dir: Option<Arc<tempfile::TempDir>>,
     pub scrollable_id: widget::Id,
@@ -209,6 +217,8 @@ impl Tab {
             search: String::new(),
             password_input: String::new(),
             password_hidden: true,
+            unlock_error: false,
+            checking_password: false,
             temp_dir: None,
             scrollable_id: widget::Id::unique(),
             password_id: widget::Id::unique(),
@@ -245,7 +255,22 @@ impl Tab {
         tab
     }
 
+    /// Forgets the scroll position; the caller scrolls the list back to the top.
+    fn reset_scroll(&mut self) {
+        self.viewport = self.viewport.map(|(_, height)| (0.0, height));
+    }
+
+    /// Scrolls so the item at `index` is near the top third of the list.
+    fn scroll_to_index(&mut self, index: usize) -> Command {
+        let height = self.viewport.map_or(600.0, |(_, h)| h);
+        let y = (index as f32 * Self::row_height() - height / 3.0).max(0.0);
+        self.viewport = Some((y, height));
+        Command::ScrollTo(y)
+    }
+
     fn reset_view(&mut self) {
+        self.reset_scroll();
+        self.unlock_error = false;
         self.status = Status::Loading;
         self.search.clear();
         self.items.clear();
@@ -284,7 +309,8 @@ impl Tab {
         self.reset_view();
     }
 
-    pub fn set_folder_entries(&mut self, result: Result<Vec<FsEntry>, String>) {
+    /// Shows a folder listing. Returns where to scroll to show the item to select.
+    pub fn set_folder_entries(&mut self, result: Result<Vec<FsEntry>, String>) -> Option<Command> {
         match result {
             Ok(entries) => {
                 self.fs_entries = entries;
@@ -297,9 +323,14 @@ impl Tab {
                         .position(|i| i.fs_path.as_deref() == Some(select.as_path()))
                 {
                     self.select_only(index);
+                    return Some(self.scroll_to_index(index));
                 }
+                None
             }
-            Err(err) => self.status = Status::Error(err),
+            Err(err) => {
+                self.status = Status::Error(err);
+                None
+            }
         }
     }
 
@@ -467,6 +498,37 @@ impl Tab {
             .collect()
     }
 
+    /// Like [`Tab::selected_command_paths`], adding the other volumes of any selected
+    /// split archive, so extracting one volume brings the whole set.
+    pub fn selected_command_paths_with_volumes(&self) -> Vec<String> {
+        let mut paths = self.selected_command_paths();
+        let Some(listing) = &self.listing else {
+            return paths;
+        };
+        for item in self.selected().filter(|i| !i.is_dir) {
+            let dir = parent(&item.path);
+            let Some(node) = self.tree.get(dir) else {
+                continue;
+            };
+            let siblings: Vec<String> = node
+                .files
+                .iter()
+                .map(|&i| file_name(&listing.entries[i].path).to_string())
+                .collect();
+            if let Some((_, members)) = crate::archive::volume_set(&siblings, &item.name) {
+                for member in members {
+                    let member_path = join(dir, &member);
+                    if let Some(entry) = listing.entries.iter().find(|e| e.path == member_path)
+                        && !paths.contains(&entry.raw_path)
+                    {
+                        paths.push(entry.raw_path.clone());
+                    }
+                }
+            }
+        }
+        paths
+    }
+
     /// The deepest folder that holds every selected item.
     pub fn selection_parent(&self) -> String {
         let mut common: Option<String> = None;
@@ -499,9 +561,11 @@ impl Tab {
 
     pub fn temp_root(&mut self) -> std::io::Result<PathBuf> {
         if self.temp_dir.is_none() {
+            // Inner archives can be gigabytes: keep them in the cache folder on disk
+            // rather than /tmp, which is often in memory
             let dir = tempfile::Builder::new()
-                .prefix("archive-utility-open-")
-                .tempdir()?;
+                .prefix("open-")
+                .tempdir_in(crate::folder::cache_dir()?)?;
             self.temp_dir = Some(Arc::new(dir));
         }
         Ok(self.temp_dir.as_ref().unwrap().path().to_path_buf())
@@ -509,6 +573,7 @@ impl Tab {
 
     pub fn change_dir(&mut self, path: String) {
         if self.tree.is_dir(&path) {
+            self.reset_scroll();
             self.cwd = path;
             self.search.clear();
             self.anchor = None;
@@ -522,6 +587,7 @@ impl Tab {
 
     pub fn set_search(&mut self, search: String) {
         if self.search != search {
+            self.reset_scroll();
             self.search = search;
             self.anchor = None;
             self.rebuild_items();
@@ -855,22 +921,27 @@ impl Tab {
                         self.select_after_load = Some(self.dir.clone());
                         self.set_folder(parent);
                         commands.push(Command::Reload);
+                        commands.push(Command::ScrollTo(0.0));
                     }
                 } else if self.cwd.is_empty() && self.is_nested() {
                     self.leave_nested();
+                    if let Some(index) = self.items.iter().position(|i| i.selected) {
+                        commands.push(self.scroll_to_index(index));
+                    }
                 } else if self.cwd.is_empty() {
                     // Leave the archive for the folder it is in, like 7-Zip
                     let archive = self.path.clone();
                     self.select_after_load = Some(archive);
                     self.set_folder(self.containing_dir());
                     commands.push(Command::Reload);
+                    commands.push(Command::ScrollTo(0.0));
                 } else if !self.cwd.is_empty() {
                     let previous = self.cwd.clone();
                     self.change_dir(parent(&previous).to_string());
                     // Select the folder we came from
                     if let Some(index) = self.items.iter().position(|i| i.path == previous) {
                         self.select_only(index);
-                        commands.extend(self.scroll_to_item(index));
+                        commands.push(self.scroll_to_index(index));
                     }
                 }
             }
@@ -906,6 +977,13 @@ impl Tab {
             }
             Message::PasswordInput(input) => self.password_input = input,
             Message::PasswordVisible => self.password_hidden = !self.password_hidden,
+            Message::UnlockFiles => {
+                if !self.password_input.is_empty() && !self.checking_password {
+                    self.checking_password = true;
+                    self.unlock_error = false;
+                    commands.push(Command::CheckPassword(self.password_input.clone()));
+                }
+            }
             Message::PasswordSubmit => {
                 if !self.password_input.is_empty() {
                     self.password = Some(std::mem::take(&mut self.password_input));
@@ -972,13 +1050,15 @@ impl Tab {
         }
         // In an archive, show fewer folders so the archive's own path has room
         let max = match (self.is_archive(), self.is_nested()) {
-            (_, true) => 1,
-            (true, false) => 2,
+            // Inside an inner archive the archive chain needs the room
+            (_, true) => 0,
+            (true, false) => 1,
             (false, false) => MAX_FOLDER_CRUMBS,
         };
         if folders.len() > max {
             let cut = folders.len() - max;
-            let before = folders[cut - 1].1.clone();
+            // "…" opens the deepest folder that is hidden
+            let before = folders[folders.len() - 1 - max].1.clone();
             folders.drain(..cut);
             crumbs.push(("…".to_string(), Message::GoToFolder(before)));
         }
@@ -1009,6 +1089,77 @@ impl Tab {
             }
         }
         crumbs
+    }
+
+    /// Whether the archive's files are encrypted and no password is known yet.
+    pub fn files_locked(&self) -> bool {
+        self.is_archive()
+            && self.password.is_none()
+            && self
+                .listing
+                .as_ref()
+                .is_some_and(|l| l.entries.iter().any(|e| e.encrypted))
+    }
+
+    /// Result of checking a password typed in the unlock bar.
+    pub fn password_checked(&mut self, password: String, ok: bool) {
+        self.checking_password = false;
+        self.unlock_error = !ok;
+        if ok {
+            self.password = Some(password);
+            self.password_input.clear();
+        }
+    }
+
+    /// Bar above the list asking for the password of encrypted files.
+    fn unlock_bar(&self) -> Element<'_, Message> {
+        let cosmic_theme::Spacing {
+            space_xxs, space_s, ..
+        } = theme::spacing();
+        let mut row = widget::row::with_capacity(5)
+            .align_y(Alignment::Center)
+            .spacing(space_s);
+        row = row.push(
+            icon::from_name("system-lock-screen-symbolic")
+                .size(16)
+                .icon(),
+        );
+        row = row.push(
+            widget::text::body(if self.unlock_error {
+                fl!("wrong-password")
+            } else {
+                fl!("files-locked")
+            })
+            .width(Length::Fill),
+        );
+        let mut input = widget::secure_input(
+            fl!("password"),
+            self.password_input.as_str(),
+            Some(Message::PasswordVisible),
+            self.password_hidden,
+        )
+        .id(self.password_id.clone())
+        .width(Length::Fixed(240.0));
+        if !self.checking_password {
+            input = input
+                .on_input(Message::PasswordInput)
+                .on_submit(|_| Message::UnlockFiles);
+        }
+        row = row.push(input);
+        row = row.push(
+            widget::button::suggested(fl!("unlock")).on_press_maybe(
+                (!self.password_input.is_empty() && !self.checking_password)
+                    .then_some(Message::UnlockFiles),
+            ),
+        );
+        widget::container(
+            widget::layer_container(row)
+                .layer(cosmic_theme::Layer::Primary)
+                .padding([space_xxs, space_s])
+                .class(theme::Container::Card),
+        )
+        .padding([0, space_s, space_xxs, space_s])
+        .into()
     }
 
     fn location_view(&self) -> Element<'_, Message> {
@@ -1056,8 +1207,12 @@ impl Tab {
                 if i > 0 {
                     row = row.push(icon::from_name("go-next-symbolic").size(16).icon());
                 }
+                let label = short_label(&label);
                 if i + 1 == count {
-                    row = row.push(widget::text::heading(label));
+                    row = row.push(
+                        widget::text::heading(label)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    );
                 } else {
                     row = row.push(
                         widget::button::text(label)
@@ -1074,15 +1229,7 @@ impl Tab {
 
         if self.is_archive() && self.listing.is_some() && !self.is_writable() {
             row = row.push(widget::tooltip(
-                widget::row::with_children([
-                    icon::from_name("changes-prevent-symbolic")
-                        .size(16)
-                        .icon()
-                        .into(),
-                    widget::text::caption(fl!("read-only")).into(),
-                ])
-                .spacing(space_xxs)
-                .align_y(Alignment::Center),
+                icon::from_name("changes-prevent-symbolic").size(16).icon(),
                 widget::text::body(if self.is_nested() {
                     fl!("read-only-nested")
                 } else {
@@ -1243,6 +1390,9 @@ impl Tab {
         // Only build the rows that can be seen, the rest are replaced by space
         let (offset, height) = self.viewport.unwrap_or((0.0, size.height));
         let height = height.max(size.height);
+        // The list may have shrunk since the last scroll: never start past its end
+        let max_offset = (self.items.len() as f32 * row_height - height).max(0.0);
+        let offset = offset.clamp(0.0, max_offset);
         let first = ((offset / row_height) as usize).saturating_sub(OVERSCAN_ROWS);
         let last =
             (((offset + height) / row_height) as usize + OVERSCAN_ROWS).min(self.items.len());
@@ -1419,8 +1569,25 @@ impl Tab {
             .item_width(cosmic::widget::menu::ItemWidth::Uniform(280))
             .on_surface_action(Message::Surface);
 
-        widget::column::with_children([self.location_view(), context_menu.into()]).into()
+        let mut column = widget::column::with_capacity(3).push(self.location_view());
+        if self.files_locked() {
+            column = column.push(self.unlock_bar());
+        }
+        column.push(context_menu).into()
     }
+}
+
+/// Keeps long path bar labels short: `the.lost.child-cusa.r54` stays, longer names
+/// keep their start and end around an ellipsis.
+fn short_label(label: &str) -> String {
+    const MAX: usize = 24;
+    let count = label.chars().count();
+    if count <= MAX {
+        return label.to_string();
+    }
+    let head: String = label.chars().take(MAX / 2).collect();
+    let tail: String = label.chars().skip(count - (MAX / 2 - 1)).collect();
+    format!("{head}…{tail}")
 }
 
 /// Tab title for a folder: its name, or Home and Filesystem for those.
