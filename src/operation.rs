@@ -742,7 +742,9 @@ async fn checksums(
         }
         other => other,
     })?;
-    let report = checksum::parse(&stdout);
+    let mut report = checksum::parse(&stdout);
+    // The same order whatever order this 7-Zip walks folders in
+    report.files.sort_by(|a, b| a.name.cmp(&b.name));
     if report.files.is_empty() && report.folders == 0 {
         return Err(Error::Failed(fl!("checksum-nothing")));
     }

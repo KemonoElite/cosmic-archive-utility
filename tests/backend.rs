@@ -530,7 +530,9 @@ async fn checksums_of_files_and_entries() {
         .unwrap();
     let report = outcome.checksums.unwrap();
     assert!(report.methods.len() >= 5, "{:?}", report.methods);
-    let names: Vec<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
+    // 7-Zip versions walk folders in different orders
+    let mut names: Vec<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
+    names.sort_unstable();
     assert_eq!(names, ["a.txt", "sub/b.md", "sub/deep/c.bin"]);
     assert!(report.has_totals());
     assert_eq!(report.folders, 2);
