@@ -876,6 +876,7 @@ impl Tab {
                 entries: self.selected_command_paths_with_volumes(),
                 strip_prefix: base,
                 names,
+                temp_root: None,
             },
         ))
     }

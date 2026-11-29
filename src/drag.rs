@@ -35,6 +35,8 @@ pub struct ArchiveItems {
     pub strip_prefix: String,
     /// The dragged items, relative to `strip_prefix`.
     pub names: Vec<String>,
+    /// Where to make the private folder: the app's cache folder when not given.
+    pub temp_root: Option<PathBuf>,
 }
 
 /// The source of a drag: files on disk, or items being extracted for it.
@@ -104,9 +106,13 @@ impl DragData {
 
 /// Extracts the items into a new private folder; returns them there.
 fn extract(items: &ArchiveItems) -> Result<Vec<PathBuf>, String> {
+    let root = match &items.temp_root {
+        Some(root) => root.clone(),
+        None => crate::folder::cache_dir().map_err(|e| e.to_string())?,
+    };
     let dir = tempfile::Builder::new()
         .prefix("drag-")
-        .tempdir_in(crate::folder::cache_dir().map_err(|e| e.to_string())?)
+        .tempdir_in(root)
         .map_err(|e| e.to_string())?
         // Kept for the drop target to copy from; the cache is cleaned later
         .keep();
@@ -236,11 +242,18 @@ mod tests {
             entries: vec!["photos/notes.txt".into(), "photos/day 1".into()],
             strip_prefix: "photos".into(),
             names: vec!["notes.txt".into(), "day 1".into()],
+            // Not the cache folder: builds such as Nix's have no writable home
+            temp_root: Some(dir.path().join("cache")),
         };
+        std::fs::create_dir_all(dir.path().join("cache")).unwrap();
         let data = DragData::start(&DragSource::Archive(items));
         let paths = data.paths().expect("extracted");
         assert_eq!(paths.len(), 2);
-        assert!(paths.iter().all(|p| is_own_temporary(p)));
+        assert!(
+            paths
+                .iter()
+                .all(|p| p.starts_with(dir.path().join("cache")))
+        );
         assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "trip");
         assert_eq!(
             std::fs::read_to_string(paths[1].join("a.jpg")).unwrap(),
@@ -257,7 +270,6 @@ mod tests {
         assert_eq!(names, ["day 1", "notes.txt"]);
         let uri_list = data.as_bytes("text/uri-list").unwrap();
         assert!(String::from_utf8_lossy(&uri_list).contains("day%201"));
-        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -282,8 +294,16 @@ mod tests {
             entries: vec!["a.txt".into()],
             strip_prefix: String::new(),
             names: vec!["a.txt".into()],
+            temp_root: Some(dir.path().to_path_buf()),
         }));
         assert!(data.paths().is_none());
         assert!(data.as_bytes("text/uri-list").is_none());
+        // Its private folder was removed again
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("drag-"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 }
