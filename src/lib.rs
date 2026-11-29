@@ -11,6 +11,7 @@ use crate::config::{Config, State};
 
 pub mod app;
 pub mod archive;
+pub mod checksum;
 pub mod config;
 mod dnd;
 pub mod folder;

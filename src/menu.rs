@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use crate::app::{Action, Message};
+use crate::checksum::HashMethod;
 use crate::config::Config;
 use crate::fl;
 use crate::tab::{self, Heading, Tab};
@@ -40,6 +41,17 @@ impl MenuAction for TabAction {
     fn message(&self) -> tab::Message {
         tab::Message::ContextAction(self.0)
     }
+}
+
+/// 7-Zip's CRC menu: one entry per hash function, and "*" for all of them.
+fn checksum_menu<A: MenuAction>(wrap: impl Fn(Action) -> A) -> menu::Item<A, String> {
+    menu::Item::Folder(
+        fl!("checksum"),
+        HashMethod::MENU
+            .iter()
+            .map(|&method| menu::Item::Button(method.label(), None, wrap(Action::Checksum(method))))
+            .collect(),
+    )
 }
 
 /// Right-click menu entries for a folder on disk.
@@ -86,6 +98,7 @@ fn folder_context_menu(tab: &Tab, children: &mut Vec<menu::Item<TabAction, Strin
         children.push(menu::Item::Divider);
     }
     children.push(item(fl!("add-to-archive"), Action::AddFiles));
+    children.push(checksum_menu(TabAction));
     children.push(menu::Item::Divider);
     children.push(item(fl!("move-to-trash"), Action::Delete));
     children.push(item(fl!("delete-permanently"), Action::DeletePermanently));
@@ -126,6 +139,7 @@ pub fn context_menu(
         children.push(menu::Item::Divider);
         children.push(item(fl!("extract-to"), Action::ExtractTo));
         children.push(item(fl!("extract-here"), Action::ExtractHere));
+        children.push(checksum_menu(TabAction));
         children.push(menu::Item::Divider);
         children.push(item_optional(
             fl!("rename"),
@@ -216,6 +230,11 @@ pub fn menu_bar<'a>(
         menu_button_optional(fl!("extract-here"), Action::ExtractHere, can_extract),
         menu::Item::Divider,
         menu_button_optional(fl!("test-archive"), Action::TestArchive, can_extract),
+        if ready && selected > 0 {
+            checksum_menu(|action| action)
+        } else {
+            menu::Item::ButtonDisabled(fl!("checksum"), None, Action::Checksum(HashMethod::Crc32))
+        },
         menu_button_optional(fl!("reload"), Action::Reload, tab_opt.is_some()),
         menu::Item::Divider,
         menu_button_optional(fl!("close-tab"), Action::TabClose, tab_opt.is_some()),

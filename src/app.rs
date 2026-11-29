@@ -21,6 +21,7 @@ use cosmic::{Application, ApplicationExt, Element, cosmic_theme, executor, theme
 use crate::archive::{
     ArchiveFormat, CompressionLevel, OPEN_GLOBS, file_name, join, parent, volume_set,
 };
+use crate::checksum::{self, HashMethod};
 use crate::config::{AppTheme, Config, ExtractLayout, Favorite, OverwriteMode, State};
 use crate::dnd::DroppedFiles;
 use crate::folder::{self, FsEntry};
@@ -51,6 +52,7 @@ pub enum Action {
     AddFiles,
     AddFolder,
     AddToSidebar,
+    Checksum(HashMethod),
     ClearRecents,
     Delete,
     DeletePermanently,
@@ -109,12 +111,22 @@ impl MenuAction for NavMenuAction {
     }
 }
 
+/// Checksums shown in the side panel.
+#[derive(Clone, Debug)]
+pub struct ChecksumResult {
+    /// The file, or the number of items, they were calculated for.
+    pub title: String,
+    pub method: HashMethod,
+    pub report: checksum::Report,
+}
+
 /// Position of a sidebar entry in [`Config::favorites`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FavoriteIndex(usize);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContextPage {
+    Checksums,
     About,
     Details,
     Settings,
@@ -224,6 +236,8 @@ pub enum Message {
     Key(Modifiers, Key, Physical),
     LaunchUrl(String),
     NavMenu(NavMenuAction),
+    ChecksumCompare(String),
+    CopyText(String),
     Listed(
         Entity,
         PathBuf,
@@ -277,6 +291,8 @@ pub struct App {
     tab_model: segmented_button::SingleSelectModel,
     nav_model: segmented_button::SingleSelectModel,
     context_page: ContextPage,
+    checksums: Option<ChecksumResult>,
+    checksum_compare: String,
     dialog_pages: VecDeque<DialogPage>,
     dialog_text_input: widget::Id,
     search_id: widget::Id,
@@ -1086,6 +1102,7 @@ impl App {
                 }
             }
             Action::ClearRecents => self.set_recents(Vec::new()),
+            Action::Checksum(method) => return self.checksum(entity, method),
             Action::AddToSidebar => {
                 if let Some((_, tab)) = self.tab(Some(entity))
                     && !tab.is_archive()
@@ -1489,6 +1506,24 @@ impl App {
                             });
                         tasks.push(self.toast(toast));
                     }
+                    Operation::Checksum { method, names, .. } => {
+                        if let Some(report) = outcome.checksums {
+                            let title = match &names[..] {
+                                [name] => name.file_name().map_or_else(
+                                    || name.display().to_string(),
+                                    |n| n.to_string_lossy().into_owned(),
+                                ),
+                                names => fl!("items", items = names.len()),
+                            };
+                            self.checksums = Some(ChecksumResult {
+                                title,
+                                method: *method,
+                                report,
+                            });
+                            self.context_page = ContextPage::Checksums;
+                            self.core.window.show_context = true;
+                        }
+                    }
                     Operation::Create { output, .. } => {
                         tasks.push(self.toast(widget::Toast::new(operation.completed_text())));
                         // Show the new archive in the folder it was made in, or open it
@@ -1705,6 +1740,197 @@ impl App {
             }
         }
         settings::view_column(sections).into()
+    }
+
+    /// Calculates checksums of the selection, like 7-Zip's CRC menu.
+    fn checksum(&mut self, entity: Entity, method: HashMethod) -> Task<Message> {
+        let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
+            return Task::none();
+        };
+        if !tab.is_archive() {
+            let names: Vec<PathBuf> = tab
+                .selected()
+                .filter_map(|i| i.fs_path.as_deref()?.strip_prefix(&tab.dir).ok())
+                .map(Path::to_path_buf)
+                .collect();
+            if names.is_empty() {
+                return Task::none();
+            }
+            let dir = tab.dir.clone();
+            return self.operation(Operation::Checksum {
+                method,
+                dir,
+                names,
+                archive: None,
+                password: None,
+                tarball: false,
+                entries: Vec::new(),
+                temp_root: PathBuf::new(),
+            });
+        }
+
+        // Entries of an archive are extracted to a private folder first
+        let Some(listing) = tab.listing.clone() else {
+            return Task::none();
+        };
+        let base = tab.selection_parent();
+        let names: Vec<PathBuf> = tab
+            .selected()
+            .map(|i| {
+                let relative = i.path.strip_prefix(base.as_str()).unwrap_or(&i.path);
+                PathBuf::from(relative.trim_start_matches('/'))
+            })
+            .collect();
+        if names.is_empty() {
+            return Task::none();
+        }
+        let entries = tab.selected_command_paths();
+        let needs_password = tab.needs_password_for_selection();
+        let temp_root = match tab.temp_root() {
+            Ok(root) => root,
+            Err(err) => return self.error_dialog(err.to_string()),
+        };
+        let operation = Operation::Checksum {
+            method,
+            dir: PathBuf::from(base),
+            names,
+            archive: Some(tab.path.clone()),
+            password: tab.password.clone(),
+            tarball: listing.is_tarball(),
+            entries,
+            temp_root,
+        };
+        self.operation_with_password(operation, needs_password)
+    }
+
+    /// The results of the last checksum calculation.
+    fn checksums_view(&self) -> Element<'_, Message> {
+        /// Folders can hold thousands of files: list the first ones, the sums cover all
+        const MAX_FILES: usize = 200;
+        let cosmic_theme::Spacing {
+            space_xxs, space_m, ..
+        } = theme::spacing();
+
+        let Some(result) = &self.checksums else {
+            return widget::text::body(fl!("no-checksums")).into();
+        };
+        let report = &result.report;
+        let compare = self.checksum_compare.trim();
+        let matches = |value: &str| !compare.is_empty() && value.eq_ignore_ascii_case(compare);
+
+        let hash_row = |label: String, value: &str| -> Element<'_, Message> {
+            let matched = matches(value);
+            // Long hashes have no spaces: break them anywhere
+            let mut text = widget::text::monotext(value.to_string())
+                .wrapping(cosmic::iced::widget::text::Wrapping::Glyph)
+                .width(Length::Fill);
+            if matched {
+                text = text.class(theme::Text::Accent);
+            }
+            let mut heading = widget::row::with_capacity(2)
+                .spacing(space_xxs)
+                .align_y(Alignment::Center)
+                .push(widget::text::caption_heading(label));
+            if matched {
+                heading = heading.push(
+                    widget::text::caption_heading(fl!("checksum-matches"))
+                        .class(theme::Text::Accent),
+                );
+            }
+            let copy = widget::tooltip(
+                widget::button::icon(icon::from_name("edit-copy-symbolic"))
+                    .on_press(Message::CopyText(value.to_string())),
+                widget::text::body(fl!("copy")),
+                widget::tooltip::Position::Left,
+            );
+            widget::row::with_capacity(2)
+                .spacing(space_xxs)
+                .align_y(Alignment::Center)
+                .push(
+                    widget::column::with_capacity(2)
+                        .spacing(space_xxs)
+                        .width(Length::Fill)
+                        .push(heading)
+                        .push(text),
+                )
+                .push(copy)
+                .into()
+        };
+
+        let mut column = widget::column::with_capacity(4).spacing(space_m);
+
+        // Paste a published checksum to see whether one of these is the same
+        let any_match = report
+            .files
+            .iter()
+            .flat_map(|f| f.values.iter())
+            .any(|v| matches(v))
+            || report.totals.iter().any(|t| matches(&t.value));
+        let mut compare_column = widget::column::with_capacity(3)
+            .spacing(space_xxs)
+            .push(widget::text::heading(fl!("checksum-compare")))
+            .push(
+                widget::text_input(fl!("checksum-compare-placeholder"), &self.checksum_compare)
+                    .on_input(Message::ChecksumCompare)
+                    .on_clear(Message::ChecksumCompare(String::new())),
+            );
+        if !compare.is_empty() {
+            compare_column = compare_column.push(if any_match {
+                widget::text::body(fl!("checksum-match")).class(theme::Text::Accent)
+            } else {
+                widget::text::body(fl!("checksum-no-match"))
+            });
+        }
+        column = column.push(compare_column);
+
+        for file in report.files.iter().take(MAX_FILES) {
+            let mut section = settings::section().title(file.name.clone());
+            if let Some(size) = file.size {
+                section = section.add(settings::item(
+                    fl!("size"),
+                    widget::text::body(format_size(size)),
+                ));
+            }
+            for (method, value) in report.methods.iter().zip(&file.values) {
+                if !value.is_empty() {
+                    section = section.add(hash_row(checksum::display_name(method), value));
+                }
+            }
+            column = column.push(section);
+        }
+        if report.files.len() > MAX_FILES {
+            let more = report.files.len() - MAX_FILES;
+            column = column.push(widget::text::body(fl!("checksum-more-files", items = more)));
+        }
+
+        if report.has_totals() {
+            let mut section = settings::section()
+                .title(fl!("checksum-totals", name = result.title.clone()))
+                .add(settings::item(
+                    fl!("checksum-files"),
+                    widget::text::body(report.files.len().to_string()),
+                ))
+                .add(settings::item(
+                    fl!("checksum-folders"),
+                    widget::text::body(report.folders.to_string()),
+                ))
+                .add(settings::item(
+                    fl!("size"),
+                    widget::text::body(format_size(report.size)),
+                ));
+            for total in &report.totals {
+                let method = checksum::display_name(&total.method);
+                let label = if total.with_names {
+                    fl!("checksum-data-and-names", method = method)
+                } else {
+                    fl!("checksum-data", method = method)
+                };
+                section = section.add(hash_row(label, &total.value));
+            }
+            column = column.push(section);
+        }
+
+        column.into()
     }
 
     fn details(&self) -> Element<'_, Message> {
@@ -2172,6 +2398,7 @@ fn operation_has_password(operation: &Operation) -> bool {
         | Operation::Delete { password, .. }
         | Operation::Rename { password, .. }
         | Operation::Test { password, .. }
+        | Operation::Checksum { password, .. }
         | Operation::Create { password, .. } => password.is_some(),
     }
 }
@@ -2232,6 +2459,8 @@ impl Application for App {
             tab_model: segmented_button::ModelBuilder::default().build(),
             nav_model,
             context_page: ContextPage::Details,
+            checksums: None,
+            checksum_compare: String::new(),
             dialog_pages: VecDeque::new(),
             dialog_text_input: widget::Id::new("Dialog Text Input"),
             search_id: widget::Id::new("Archive Search"),
@@ -2659,6 +2888,13 @@ impl Application for App {
                     NavMenuAction::RestoreDefaults => self.set_favorites(Favorite::defaults()),
                 }
             }
+            Message::ChecksumCompare(text) => self.checksum_compare = text,
+            Message::CopyText(text) => {
+                return Task::batch([
+                    cosmic::iced::clipboard::write(text),
+                    self.toast(widget::Toast::new(fl!("copied"))),
+                ]);
+            }
             Message::LaunchUrl(url) => {
                 if let Err(err) = open::that_detached(&url) {
                     log::warn!("failed to open {url:?}: {err}");
@@ -2899,6 +3135,11 @@ impl Application for App {
                 |url| Message::LaunchUrl(url.to_string()),
                 Message::ToggleContextPage(ContextPage::About),
             ),
+            ContextPage::Checksums => context_drawer::context_drawer(
+                self.checksums_view(),
+                Message::ToggleContextPage(ContextPage::Checksums),
+            )
+            .title(fl!("checksums")),
             ContextPage::Details => context_drawer::context_drawer(
                 self.details(),
                 Message::ToggleContextPage(ContextPage::Details),

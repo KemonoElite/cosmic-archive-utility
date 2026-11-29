@@ -358,6 +358,8 @@ pub enum ProgressFrom {
     Stdout,
     /// The producer of a pipe prints progress on stderr (`-bsp2`).
     ProducerStderr,
+    /// The main process prints progress on stderr (`-bsp2`), its results on stdout.
+    Stderr,
 }
 
 /// Runs 7-Zip, optionally with `producer`'s stdout piped into its stdin.
@@ -397,10 +399,10 @@ pub async fn run(
         let progress_controller = (progress == ProgressFrom::Stdout).then(|| controller.clone());
         tokio::spawn(read_stream(stdout, progress_controller))
     });
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|stderr| tokio::spawn(read_stream(stderr, None)));
+    let stderr_task = child.stderr.take().map(|stderr| {
+        let progress_controller = (progress == ProgressFrom::Stderr).then(|| controller.clone());
+        tokio::spawn(read_stream(stderr, progress_controller))
+    });
 
     let status = tokio::select! {
         status = child.wait() => status?,

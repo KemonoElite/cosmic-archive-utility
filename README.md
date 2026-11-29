@@ -39,6 +39,14 @@ context drawers, dialogs, toasts and a progress footer.
   Delete or use **Move to Trash** in the right-click menu. They go to the same Trash as in
   COSMIC Files, and the notification has an **Undo** button. **Delete Permanently…**
   (Shift+Delete) skips the Trash after asking you to confirm.
+- **Checksums** like 7-Zip's CRC menu: right-click files or folders (on disk or inside an
+  archive) and pick **Checksum**, then CRC-32, CRC-64, XXH64, MD5, SHA-1, SHA-256, SHA-384,
+  SHA-512, SHA3-256, BLAKE2sp or **\* (All)**. Results open in the side panel with a copy
+  button for each value, and totals ("for data" and "for data and names") when several
+  files are included. Paste a published checksum into **Compare** to check a download.
+  Entries of an archive, nested ones included, are extracted to a temporary folder that is
+  deleted afterwards. MD5, XXH64, SHA-384, SHA-512 and SHA3-256 need a recent 7-Zip (the
+  `_7zz` in nixpkgs has them).
 - **Edit the sidebar**: right-click a folder and pick **Add to Sidebar** (or right-click an
   empty spot for **Add This Folder to Sidebar**). Right-click a sidebar entry to
   **Remove from Sidebar**, move it up or down, open it in a new tab, or
@@ -210,6 +218,7 @@ The layout follows COSMIC Files, so its conventions carry over.
 | `src/localize.rs`, `i18n/` | Fluent translations and the `fl!` macro | same |
 | `src/mime_icon.rs` | Icons from shared-mime-info | `src/mime_icon.rs` |
 | `src/trash.rs` | Move to Trash, undo, delete permanently (`trash` crate, freedesktop Trash) | `src/trash/` (gvfs) |
+| `src/checksum.rs` | Hash methods of 7-Zip's CRC menu and parsing of `7zz h` output | none (7-Zip FM's CRC menu) |
 | `src/watcher.rs` | Debounced `notify` watcher for the folders tabs show | `src/app.rs` (watcher subscription) |
 | `src/dnd.rs` | Dropped `text/uri-list` | `src/clipboard.rs` |
 | `src/operation.rs` | Extract, open, create, add, delete, rename, test | `src/operation/` |

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cosmic_archive_utility::archive::{ArchiveFormat, ArchiveTree, CompressionLevel};
+use cosmic_archive_utility::checksum::HashMethod;
 use cosmic_archive_utility::config::{ExtractLayout, OverwriteMode};
 use cosmic_archive_utility::operation::{OpenTarget, Operation};
 use cosmic_archive_utility::sevenzip::{self, Controller, Error};
@@ -486,4 +487,88 @@ async fn nested_split_encrypted_archive() {
     assert_eq!(inner_listing.info.volumes, Some(volumes as u64));
     assert_eq!(inner_listing.entries[0].path, "secret.bin");
     assert_eq!(inner_listing.entries[0].size, 90_000);
+}
+
+const ALPHA_SHA256: &str = "8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8";
+const BETA_SHA256: &str = "88cca27a433ef8c54280a9885bc591b617bbe42ee7a83f1c48f108172000ae33";
+
+fn checksum_op(method: HashMethod, dir: &Path, names: &[&str]) -> Operation {
+    Operation::Checksum {
+        method,
+        dir: dir.to_path_buf(),
+        names: names.iter().map(PathBuf::from).collect(),
+        archive: None,
+        password: None,
+        tarball: false,
+        entries: Vec::new(),
+        temp_root: PathBuf::new(),
+    }
+}
+
+#[tokio::test]
+async fn checksums_of_files_and_entries() {
+    let Some(bin) = bin() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let src = sample_tree(dir.path());
+
+    // One file on disk
+    let outcome = checksum_op(HashMethod::Sha256, &src, &["a.txt"])
+        .perform(bin.clone(), Controller::default())
+        .await
+        .unwrap();
+    let report = outcome.checksums.unwrap();
+    assert_eq!(report.methods, ["SHA256"]);
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].name, "a.txt");
+    assert_eq!(report.files[0].values, [ALPHA_SHA256]);
+    assert!(!report.has_totals());
+
+    // A file and a folder, every method this 7-Zip has
+    let outcome = checksum_op(HashMethod::All, &src, &["a.txt", "sub"])
+        .perform(bin.clone(), Controller::default())
+        .await
+        .unwrap();
+    let report = outcome.checksums.unwrap();
+    assert!(report.methods.len() >= 5, "{:?}", report.methods);
+    let names: Vec<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["a.txt", "sub/b.md", "sub/deep/c.bin"]);
+    assert!(report.has_totals());
+    assert_eq!(report.folders, 2);
+
+    // An entry of an encrypted archive, extracted to a private folder first
+    let archive = dir.path().join("secret.7z");
+    create_op(
+        archive.clone(),
+        vec![src.clone()],
+        ArchiveFormat::SevenZip,
+        Some("pw"),
+    )
+    .perform(bin.clone(), Controller::default())
+    .await
+    .unwrap();
+    let temp_root = dir.path().join("temp");
+    let entry_op = |password: Option<&str>| Operation::Checksum {
+        method: HashMethod::Sha256,
+        dir: PathBuf::from("src/sub"),
+        names: vec![PathBuf::from("b.md")],
+        archive: Some(archive.clone()),
+        password: password.map(String::from),
+        tarball: false,
+        entries: vec!["src/sub/b.md".to_string()],
+        temp_root: temp_root.clone(),
+    };
+    let err = entry_op(None)
+        .perform(bin.clone(), Controller::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::PasswordRequired), "{err:?}");
+    let outcome = entry_op(Some("pw"))
+        .perform(bin.clone(), Controller::default())
+        .await
+        .unwrap();
+    let report = outcome.checksums.unwrap();
+    assert_eq!(report.files[0].name, "b.md");
+    assert_eq!(report.files[0].values, [BETA_SHA256]);
+    // The extracted copy is gone
+    assert_eq!(fs::read_dir(&temp_root).unwrap().count(), 0);
 }

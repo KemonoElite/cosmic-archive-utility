@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use cosmic::widget::segmented_button::Entity;
 
 use crate::archive::{ArchiveFormat, CompressionLevel, archive_stem, unique_path};
+use crate::checksum::{self, HashMethod};
 use crate::config::{ExtractLayout, OverwriteMode};
 use crate::fl;
 use crate::sevenzip::{self, Controller, Error, Invocation, ProgressFrom, password_arg};
@@ -74,6 +75,21 @@ pub enum Operation {
         archive: PathBuf,
         password: Option<String>,
     },
+    /// Calculates checksums of files and folders on disk, or of entries of an archive,
+    /// which are extracted to a private folder first.
+    Checksum {
+        method: HashMethod,
+        /// The folder the names are relative to: on disk, or inside the archive.
+        dir: PathBuf,
+        names: Vec<PathBuf>,
+        /// The archive the names are in, with what is needed to extract them.
+        archive: Option<PathBuf>,
+        password: Option<String>,
+        tarball: bool,
+        /// Raw 7-Zip paths to extract.
+        entries: Vec<String>,
+        temp_root: PathBuf,
+    },
 }
 
 /// Where a file extracted by [`Operation::Open`] is opened.
@@ -90,6 +106,15 @@ pub enum OpenTarget {
 pub struct Outcome {
     /// The extracted item or folder, the created archive, or the opened file.
     pub path: Option<PathBuf>,
+    pub checksums: Option<checksum::Report>,
+}
+
+/// The file name, or the number of items, a checksum is calculated for.
+fn checksum_subject(names: &[PathBuf]) -> String {
+    match names {
+        [name] => display_name(name),
+        names => fl!("items", items = names.len()),
+    }
 }
 
 fn display_name(path: &Path) -> String {
@@ -110,6 +135,7 @@ impl Operation {
             | Self::Rename { archive, .. }
             | Self::Test { archive, .. } => archive,
             Self::Create { output, .. } => output,
+            Self::Checksum { archive, dir, .. } => archive.as_deref().unwrap_or(dir),
         }
     }
 
@@ -122,6 +148,7 @@ impl Operation {
             | Self::Delete { password, .. }
             | Self::Rename { password, .. }
             | Self::Test { password, .. }
+            | Self::Checksum { password, .. }
             | Self::Create { password, .. } => *password = Some(new_password),
         }
         self
@@ -154,6 +181,11 @@ impl Operation {
             }
             Self::Rename { .. } => fl!("pending-rename", name = name),
             Self::Test { .. } => fl!("pending-test", name = name),
+            Self::Checksum { method, names, .. } => fl!(
+                "pending-checksum",
+                method = method.label(),
+                name = checksum_subject(names)
+            ),
         }
     }
 
@@ -171,6 +203,7 @@ impl Operation {
             }
             Self::Rename { .. } => fl!("completed-rename", name = name),
             Self::Test { .. } => fl!("completed-test", name = name),
+            Self::Checksum { .. } => String::new(),
         }
     }
 
@@ -224,10 +257,37 @@ impl Operation {
                 .await?;
                 let file = temp_root.join(&path);
                 if file.exists() {
-                    Ok(Outcome { path: Some(file) })
+                    Ok(Outcome {
+                        path: Some(file),
+                        ..Outcome::default()
+                    })
                 } else {
                     Err(Error::Failed(fl!("extracted-file-missing")))
                 }
+            }
+            Self::Checksum {
+                method,
+                dir,
+                names,
+                archive,
+                password,
+                tarball,
+                entries,
+                temp_root,
+            } => {
+                checksums(
+                    &bin,
+                    method,
+                    &dir,
+                    &names,
+                    archive.as_deref(),
+                    password.as_deref(),
+                    tarball,
+                    &entries,
+                    &temp_root,
+                    &controller,
+                )
+                .await
             }
             Self::Create {
                 output,
@@ -252,7 +312,10 @@ impl Operation {
                     // Do not leave a partial archive behind
                     let _ = tokio::fs::remove_file(&output).await;
                 }
-                result.map(|()| Outcome { path: Some(output) })
+                result.map(|()| Outcome {
+                    path: Some(output),
+                    ..Outcome::default()
+                })
             }
             Self::Add {
                 archive,
@@ -457,7 +520,10 @@ async fn extract(
 
     // Removes whatever was skipped
     drop(staging);
-    Ok(Outcome { path: Some(placed) })
+    Ok(Outcome {
+        path: Some(placed),
+        ..Outcome::default()
+    })
 }
 
 /// Moves `src` to `dst`, resolving a conflict according to `mode`. Folders are merged.
@@ -619,4 +685,69 @@ async fn add(
     )
     .await?;
     Ok(())
+}
+
+/// Runs `7zz h` on `names` in `dir`, extracting them from `archive` first if given.
+#[allow(clippy::too_many_arguments)]
+async fn checksums(
+    bin: &Path,
+    method: HashMethod,
+    dir: &Path,
+    names: &[PathBuf],
+    archive: Option<&Path>,
+    password: Option<&str>,
+    tarball: bool,
+    entries: &[String],
+    temp_root: &Path,
+    controller: &Controller,
+) -> Result<Outcome, Error> {
+    // Removed when this returns, whatever happens
+    let mut staging = None;
+    let cwd = match archive {
+        Some(archive) => {
+            tokio::fs::create_dir_all(temp_root).await?;
+            let temp = tempfile::Builder::new()
+                .prefix("checksum-")
+                .tempdir_in(temp_root)?;
+            let (producer, main, progress) =
+                extract_invocations(archive, password, tarball, temp.path());
+            let (main, _list) = main.paths(entries)?;
+            sevenzip::run(
+                bin,
+                producer,
+                main,
+                progress,
+                password.is_some(),
+                controller,
+            )
+            .await?;
+            let cwd = temp.path().join(dir);
+            staging = Some(temp);
+            cwd
+        }
+        None => dir.to_path_buf(),
+    };
+
+    let main = Invocation::new(["h"])
+        .arg(format!("-scrc{}", method.switch()))
+        .args(["-bsp2", "-bso1", "-bse2", "-sccUTF-8", "-spd"])
+        .cwd(&cwd)
+        .arg("--")
+        .args(names.iter().map(|n| n.as_os_str().to_os_string()));
+    let result = sevenzip::run(bin, None, main, ProgressFrom::Stderr, false, controller).await;
+    drop(staging);
+    let stdout = result.map_err(|err| match err {
+        Error::Failed(message) if message.contains("E_NOTIMPL") => {
+            Error::Failed(fl!("checksum-unsupported", method = method.label()))
+        }
+        other => other,
+    })?;
+    let report = checksum::parse(&stdout);
+    if report.files.is_empty() && report.folders == 0 {
+        return Err(Error::Failed(fl!("checksum-nothing")));
+    }
+    Ok(Outcome {
+        path: None,
+        checksums: Some(report),
+    })
 }

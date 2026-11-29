@@ -285,3 +285,28 @@ remove-from-sidebar = Remove from Sidebar
 restore-default-places = Restore Default Places
 move-up = Move Up
 move-down = Move Down
+
+# Checksums
+checksum = Checksum
+checksums = Checksums
+checksum-all = * (All)
+pending-checksum = Calculating { $method } for { $name }…
+checksum-unsupported = This version of 7-Zip cannot calculate { $method }. A newer 7-Zip can.
+checksum-nothing = 7-Zip did not return any checksums.
+no-checksums = No checksums yet. Select files and use Checksum in the right-click menu.
+checksum-compare = Compare
+checksum-compare-placeholder = Paste a checksum to compare
+checksum-match = The checksum matches.
+checksum-matches = Matches
+checksum-no-match = None of these checksums match.
+checksum-more-files = { $items ->
+    [one] 1 more file is not listed. The totals include it.
+   *[other] { $items } more files are not listed. The totals include them.
+}
+checksum-totals = Totals for { $name }
+checksum-files = Files
+checksum-folders = Folders
+checksum-data = { $method } for data
+checksum-data-and-names = { $method } for data and names
+copy = Copy
+copied = Copied to the clipboard
