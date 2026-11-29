@@ -1895,7 +1895,7 @@ impl App {
                         .title(tab.title.clone())
                         .add(settings::item(
                             fl!("path"),
-                            widget::text::body(tab.dir.display().to_string()),
+                            widget::text::body(display_path(&tab.dir)),
                         ))
                         .add(settings::item(
                             fl!("files"),
@@ -1913,7 +1913,7 @@ impl App {
                 if let Some(path) = &item.fs_path {
                     section = section.add(settings::item(
                         fl!("path"),
-                        widget::text::body(path.display().to_string()),
+                        widget::text::body(display_path(path)),
                     ));
                 }
                 if !item.is_dir {
@@ -1930,7 +1930,7 @@ impl App {
                 if let Some(modified) = &item.modified {
                     section = section.add(settings::item(
                         fl!("modified"),
-                        widget::text::body(modified.clone()),
+                        widget::text::body(whole_seconds(modified)),
                     ));
                 }
                 if item.is_archive {
@@ -2376,7 +2376,7 @@ impl App {
                     if let Some(modified) = &entry.modified {
                         section = section.add(settings::item(
                             fl!("modified"),
-                            widget::text::body(modified.clone()),
+                            widget::text::body(whole_seconds(modified)),
                         ));
                     }
                     if let Some(method) = &entry.method {
@@ -2438,12 +2438,7 @@ impl App {
         ));
         section = section.add(settings::item(
             fl!("location"),
-            widget::text::body(
-                tab.path
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-            ),
+            widget::text::body(tab.path.parent().map(display_path).unwrap_or_default()),
         ));
         if let Some(physical) = info.physical_size {
             section = section.add(settings::item(
@@ -2727,7 +2722,7 @@ impl App {
             widget::column::with_children([
                 widget::text::heading(fl!("location")).into(),
                 widget::row::with_children([
-                    widget::text::body(page.dest.display().to_string())
+                    widget::text::body(display_path(&page.dest))
                         .width(Length::Fill)
                         .into(),
                     widget::button::standard(fl!("change"))
@@ -2788,6 +2783,14 @@ impl App {
 
         dialog.control(widget::space::vertical().height(Length::Fixed(f32::from(space_s))))
     }
+}
+
+/// A time as 7-Zip lists it ("2026-07-12 07:15:00.0000000") without the fractions
+/// of a second.
+fn whole_seconds(time: &str) -> String {
+    time.split_once('.')
+        .map_or(time, |(whole, _)| whole)
+        .to_string()
 }
 
 /// The one file selected in a folder tab, if exactly one regular file is.

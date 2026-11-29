@@ -1045,7 +1045,7 @@ impl Tab {
         let icon = f32::from(self.grid_icon_size());
         // Two lines of name below the icon
         let text_height = 2.0 * 20.0;
-        let width = (icon + 6.0 * f32::from(space_xxs)).max(96.0);
+        let width = (icon + 6.0 * f32::from(space_xxs)).max(128.0);
         let height = icon + text_height + 4.0 * f32::from(space_xxxs) + f32::from(space_xxs);
         (width, height, f32::from(space_xxs))
     }
@@ -1402,7 +1402,8 @@ impl Tab {
             (true, false) => 1,
             (false, false) => MAX_FOLDER_CRUMBS,
         };
-        if folders.len() > max {
+        // Hiding a single folder behind "…" saves nothing: show it
+        if folders.len() > max + 1 {
             let cut = folders.len() - max;
             // "…" opens the deepest folder that is hidden
             let before = folders[folders.len() - 1 - max].1.clone();
@@ -1550,29 +1551,42 @@ impl Tab {
         if self.search.is_empty() {
             let crumbs = self.crumbs();
             let count = crumbs.len();
+            let mut path = widget::row::with_capacity(count * 2).align_y(Alignment::Center);
             for (i, (label, message)) in crumbs.into_iter().enumerate() {
                 if i > 0 {
-                    row = row.push(icon::from_name("go-next-symbolic").size(16).icon());
+                    path = path.push(icon::from_name("go-next-symbolic").size(16).icon());
                 }
                 let label = short_label(&label);
                 if i + 1 == count {
-                    row = row.push(
-                        widget::text::heading(label)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    path = path.push(
+                        widget::container(widget::text::heading(label).wrapping(Wrapping::None))
+                            .padding([0, space_xxs]),
                     );
                 } else {
-                    row = row.push(
-                        widget::button::text(label)
+                    path = path.push(
+                        widget::button::custom(widget::text::body(label).wrapping(Wrapping::None))
+                            .class(cosmic::theme::Button::Text)
                             .padding([0, space_xxs])
                             .on_press(message),
                     );
                 }
             }
+            // Never wrapped: when the path is too long it scrolls, showing its end,
+            // where the current folder is
+            row = row.push(
+                widget::scrollable(path)
+                    .direction(cosmic::iced::widget::scrollable::Direction::Horizontal(
+                        cosmic::iced::widget::scrollable::Scrollbar::new()
+                            .width(0)
+                            .scroller_width(0),
+                    ))
+                    .anchor_right()
+                    .width(Length::Fill),
+            );
         } else {
             row = row.push(widget::text::heading(fl!("search")));
+            row = row.push(widget::space::horizontal());
         }
-
-        row = row.push(widget::space::horizontal());
 
         if self.is_archive() && self.listing.is_some() && !self.is_writable() {
             row = row.push(widget::tooltip(

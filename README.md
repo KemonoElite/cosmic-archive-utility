@@ -10,7 +10,13 @@ context drawers, dialogs, toasts and a progress footer.
 
 | Details | Create Archive |
 | --- | --- |
-| ![Details drawer](res/screenshots/details.png) | ![Create Archive dialog](res/screenshots/new-archive.png) |
+| ![Details of a file inside an archive](res/screenshots/details.png) | ![Create Archive dialog](res/screenshots/new-archive.png) |
+| **Grid view** | **Right-click menu** |
+| ![Downloads in grid view](res/screenshots/grid.png) | ![Right-click menu with the Checksum submenu](res/screenshots/context-menu.png) |
+| **Checksums** | **Split File** |
+| ![SHA-256 of a download, compared with a published checksum](res/screenshots/checksums.png) | ![Split File dialog](res/screenshots/split.png) |
+| **Benchmark** | |
+| ![Tools → Benchmark results](res/screenshots/benchmark.png) | |
 
 ## Features
 
