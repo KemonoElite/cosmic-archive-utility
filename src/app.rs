@@ -21,13 +21,14 @@ use cosmic::{Application, ApplicationExt, Element, cosmic_theme, executor, theme
 use crate::archive::{
     ArchiveFormat, CompressionLevel, OPEN_GLOBS, file_name, join, parent, volume_set,
 };
-use crate::config::{AppTheme, Config, ExtractLayout, OverwriteMode, State};
+use crate::config::{AppTheme, Config, ExtractLayout, Favorite, OverwriteMode, State};
 use crate::dnd::DroppedFiles;
 use crate::folder::{self, FsEntry};
 use crate::key_bind::key_binds;
 use crate::operation::{OpenTarget, Operation, Outcome};
 use crate::sevenzip::{self, Controller};
 use crate::tab::{self, Heading, Tab};
+use crate::watcher::{self, Watcher, WatcherWrapper};
 use crate::{fl, format_size, menu};
 
 #[derive(Clone, Debug)]
@@ -49,8 +50,10 @@ pub enum Action {
     About,
     AddFiles,
     AddFolder,
+    AddToSidebar,
     ClearRecents,
     Delete,
+    DeletePermanently,
     EditLocation,
     ExtractHere,
     ExtractTo,
@@ -87,6 +90,28 @@ impl MenuAction for Action {
         Message::Action(None, *self)
     }
 }
+
+/// Right-click menu actions of a sidebar entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NavMenuAction {
+    OpenInNewTab(Entity),
+    MoveUp(Entity),
+    MoveDown(Entity),
+    Remove(Entity),
+    RestoreDefaults,
+}
+
+impl MenuAction for NavMenuAction {
+    type Message = cosmic::Action<Message>;
+
+    fn message(&self) -> Self::Message {
+        cosmic::Action::App(Message::NavMenu(*self))
+    }
+}
+
+/// Position of a sidebar entry in [`Config::favorites`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FavoriteIndex(usize);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContextPage {
@@ -157,6 +182,20 @@ pub enum DialogPage {
         entity: Entity,
         paths: Vec<String>,
     },
+    /// Confirms deleting files on disk without the Trash.
+    DeleteFiles {
+        paths: Vec<PathBuf>,
+    },
+    /// Where to extract to, prefilled with the folder being browsed, like 7-Zip.
+    Extract {
+        entity: Entity,
+        title: String,
+        dest: String,
+        layout: ExtractLayout,
+        overwrite: OverwriteMode,
+        /// Whole archives are extracted, so the folder layout applies.
+        whole: bool,
+    },
     Password {
         operation: Box<Operation>,
         password: String,
@@ -184,6 +223,7 @@ pub enum Message {
     Dropped(Vec<PathBuf>),
     Key(Modifiers, Key, Physical),
     LaunchUrl(String),
+    NavMenu(NavMenuAction),
     Listed(
         Entity,
         PathBuf,
@@ -191,6 +231,16 @@ pub enum Message {
     ),
     ModifiersChanged(Modifiers),
     Scanned(Entity, PathBuf, Result<Vec<FsEntry>, String>),
+    /// Files changed on disk in a watched folder.
+    FilesChanged(Vec<PathBuf>),
+    /// Files were moved to the Trash at the given time, or failed to be.
+    Trashed(Vec<PathBuf>, i64, Result<(), String>),
+    /// Put files moved to the Trash at the given time back.
+    UndoTrash(Vec<PathBuf>, i64),
+    Restored(Result<usize, String>),
+    DeletedPermanently(usize, Result<usize, String>),
+    /// The file watcher, created by its subscription.
+    Watcher(WatcherWrapper),
     PasswordChecked(Entity, PathBuf, String, Result<(), sevenzip::Error>),
     None,
     OpenPath(PathBuf),
@@ -238,6 +288,7 @@ pub struct App {
     next_operation: u64,
     /// Quit once the operations started from the command line are done.
     exit_when_idle: bool,
+    watcher: Option<Watcher>,
     app_themes: Vec<String>,
     layout_labels: Vec<String>,
     overwrite_labels: Vec<String>,
@@ -265,81 +316,98 @@ macro_rules! config_set {
     };
 }
 
-fn file_chooser(chooser: Chooser, folders: bool, multiple: bool, title: String) -> Task<Message> {
+/// Asks the desktop's file chooser portal for files or folders.
+///
+/// The chooser opens in `start`, normally the folder the active tab is in. libcosmic's
+/// own dialog does not pass a starting folder to the portal yet, so the request is made
+/// with ashpd directly; COSMIC's portal honours it.
+fn file_chooser(
+    chooser: Chooser,
+    folders: bool,
+    multiple: bool,
+    title: String,
+    start: Option<PathBuf>,
+) -> Task<Message> {
     cosmic::task::future(async move {
-        use cosmic::dialog::file_chooser::{self, FileFilter, open};
+        use ashpd::desktop::ResponseError;
+        use ashpd::desktop::file_chooser::{FileFilter, OpenFileRequest};
+        use cosmic::dialog::ashpd;
 
-        let mut dialog = open::Dialog::new().title(title);
-        if chooser == Chooser::OpenArchives {
-            let mut archives = FileFilter::new(&fl!("archives"));
-            for glob in OPEN_GLOBS {
-                archives = archives.glob(glob);
+        let accept_label = match chooser {
+            Chooser::ExtractTo(_) => Some(fl!("extract")),
+            Chooser::CompressLocation => Some(fl!("select")),
+            _ => None,
+        };
+        let request = || {
+            let mut request = OpenFileRequest::default()
+                .title(Some(title.as_str()))
+                .accept_label(accept_label.as_deref())
+                .modal(true)
+                .directory(folders)
+                .multiple(multiple);
+            if chooser == Chooser::OpenArchives {
+                let mut archives = FileFilter::new(&fl!("archives"));
+                for glob in OPEN_GLOBS {
+                    archives = archives.glob(glob);
+                }
+                request = request
+                    .filter(archives)
+                    .filter(FileFilter::new(&fl!("all-files")).glob("*"));
             }
-            dialog = dialog
-                .filter(archives)
-                .filter(FileFilter::new(&fl!("all-files")).glob("*"));
-        }
-        let result = match (folders, multiple) {
-            (false, false) => dialog.open_file().await.map(|r| vec![r.url().clone()]),
-            (false, true) => dialog.open_files().await.map(|r| r.urls().to_vec()),
-            (true, false) => dialog.open_folder().await.map(|r| vec![r.url().clone()]),
-            (true, true) => dialog.open_folders().await.map(|r| r.urls().to_vec()),
+            request
+        };
+        let request = match start.filter(|dir| dir.is_dir()) {
+            // Only fails for paths the portal can not carry; fall back to its default
+            Some(dir) => request()
+                .current_folder::<&Path>(Some(dir.as_path()))
+                .unwrap_or_else(|_| request()),
+            None => request(),
+        };
+
+        let result = match request.send().await {
+            Ok(response) => response.response(),
+            Err(err) => Err(err),
         };
         match result {
-            Ok(urls) => Message::Chosen(
+            Ok(selected) => Message::Chosen(
                 chooser,
-                urls.into_iter()
-                    .filter_map(|url| url.to_file_path().ok())
+                selected
+                    .uris()
+                    .iter()
+                    .filter_map(|uri| url::Url::parse(uri.as_str()).ok()?.to_file_path().ok())
                     .collect(),
             ),
-            Err(file_chooser::Error::Cancelled) => Message::None,
+            Err(ashpd::Error::Response(ResponseError::Cancelled)) => Message::None,
             Err(err) => Message::ChooserFailed(err.to_string()),
         }
     })
 }
 
-/// The sidebar: home, the usual user folders and the filesystem root.
-fn places_model() -> segmented_button::SingleSelectModel {
+/// The sidebar, built from the favorites in the config.
+fn places_model(favorites: &[Favorite]) -> segmented_button::SingleSelectModel {
     let mut model = segmented_button::ModelBuilder::default().build();
-    let places = [
-        (fl!("home"), "user-home-symbolic", dirs::home_dir()),
-        (fl!("desktop"), "user-desktop-symbolic", dirs::desktop_dir()),
-        (
-            fl!("documents"),
-            "folder-documents-symbolic",
-            dirs::document_dir(),
-        ),
-        (
-            fl!("downloads"),
-            "folder-download-symbolic",
-            dirs::download_dir(),
-        ),
-        (fl!("music"), "folder-music-symbolic", dirs::audio_dir()),
-        (
-            fl!("pictures"),
-            "folder-pictures-symbolic",
-            dirs::picture_dir(),
-        ),
-        (fl!("videos"), "folder-videos-symbolic", dirs::video_dir()),
-        (
-            fl!("filesystem"),
-            "drive-harddisk-system-symbolic",
-            Some(PathBuf::from("/")),
-        ),
-    ];
-    let mut seen = Vec::new();
-    for (label, icon_name, path) in places {
-        let Some(path) = path.filter(|p| p.is_dir() && !seen.contains(p)) else {
+    for (index, favorite) in favorites.iter().enumerate() {
+        let Some(path) = favorite.path() else {
+            // A special folder this system does not have
             continue;
         };
-        seen.push(path.clone());
         model
             .insert()
-            .text(label)
-            .icon(icon::from_name(icon_name).size(16).icon())
-            .data(path);
+            .text(favorite.label())
+            .icon(icon::from_name(favorite.icon_name()).size(16).icon())
+            .data(path)
+            .data(FavoriteIndex(index));
     }
     model
+}
+
+/// A path as typed in the Extract dialog: the home folder is shown as `~`.
+fn display_path(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 /// The file name of a path, for checking its extension.
@@ -485,6 +553,29 @@ impl App {
     }
 
     /// Highlights the place in the sidebar that the active tab is browsing.
+    /// Rebuilds the sidebar after its favorites changed.
+    fn rebuild_places(&mut self) {
+        self.nav_model = places_model(&self.config.favorites);
+        self.sync_nav();
+    }
+
+    /// Favorite indexes of a sidebar entry and the shown entry above or below it.
+    fn nav_neighbor(&self, id: Entity, up: bool) -> Option<(usize, usize)> {
+        let shown: Vec<(Entity, usize)> = self
+            .nav_model
+            .iter()
+            .filter_map(|e| self.nav_model.data::<FavoriteIndex>(e).map(|i| (e, i.0)))
+            .collect();
+        let pos = shown.iter().position(|(e, _)| *e == id)?;
+        let other = if up { pos.checked_sub(1)? } else { pos + 1 };
+        Some((shown[pos].1, shown.get(other)?.1))
+    }
+
+    fn set_favorites(&mut self, favorites: Vec<Favorite>) {
+        config_set!(self, favorites, favorites);
+        self.rebuild_places();
+    }
+
     fn sync_nav(&mut self) {
         let dir = self
             .tab_model
@@ -543,7 +634,70 @@ impl App {
         ])
     }
 
+    /// Watches the folders the tabs show: a folder tab's folder, or the folder an
+    /// archive is in, so an archive changed by another program is read again.
+    fn update_watcher(&mut self) {
+        let paths = self
+            .tab_model
+            .iter()
+            .filter_map(|e| self.tab_model.data::<Tab>(e))
+            .map(Tab::containing_dir)
+            .collect();
+        if let Some(watcher) = &mut self.watcher {
+            watcher.set_paths(paths);
+        }
+    }
+
+    /// Refreshes the tabs that show something that changed on disk.
+    fn files_changed(&mut self, paths: &[PathBuf]) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let entities: Vec<Entity> = self.tab_model.iter().collect();
+        for entity in entities {
+            let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
+                continue;
+            };
+            if tab.status == tab::Status::Loading {
+                continue;
+            }
+            if !tab.is_archive() {
+                let affected = paths
+                    .iter()
+                    .any(|p| *p == tab.dir || p.parent() == Some(tab.dir.as_path()));
+                if !affected {
+                    continue;
+                }
+                if !tab.dir.is_dir() {
+                    // The folder itself was removed or renamed: go to what is left
+                    let existing = tab
+                        .dir
+                        .ancestors()
+                        .find(|a| a.is_dir())
+                        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+                    tab.set_folder(existing);
+                    self.sync_tab_header(entity);
+                    tasks.push(self.scroll_top(entity));
+                }
+                tasks.push(self.load_tab(entity));
+            } else if !tab.is_nested() && paths.contains(&tab.path) {
+                // Our own edits reload the archive when they finish
+                let archive = tab.path.clone();
+                let editing = self
+                    .pending
+                    .values()
+                    .any(|(op, _)| op.modifies_archive() && op.archive() == archive);
+                if !editing {
+                    tasks.push(self.load_tab(entity));
+                }
+            }
+        }
+        if !tasks.is_empty() {
+            tasks.push(self.update_title());
+        }
+        Task::batch(tasks)
+    }
+
     fn load_tab(&mut self, entity: Entity) -> Task<Message> {
+        self.update_watcher();
         let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
             return Task::none();
         };
@@ -646,6 +800,21 @@ impl App {
     }
 
     fn extract(&mut self, entity: Entity, dest: PathBuf) -> Task<Message> {
+        self.extract_with(
+            entity,
+            dest,
+            self.config.extract_layout,
+            self.config.overwrite,
+        )
+    }
+
+    fn extract_with(
+        &mut self,
+        entity: Entity,
+        dest: PathBuf,
+        layout: ExtractLayout,
+        overwrite: OverwriteMode,
+    ) -> Task<Message> {
         let Some(tab) = self.tab_model.data::<Tab>(entity) else {
             return Task::none();
         };
@@ -663,8 +832,8 @@ impl App {
                         entries: Vec::new(),
                         strip_prefix: String::new(),
                         dest: dest.clone(),
-                        layout: self.config.extract_layout,
-                        overwrite: self.config.overwrite,
+                        layout,
+                        overwrite,
                     })
                 })
                 .collect();
@@ -687,8 +856,8 @@ impl App {
             entries,
             strip_prefix,
             dest,
-            layout: self.config.extract_layout,
-            overwrite: self.config.overwrite,
+            layout,
+            overwrite,
         };
         self.operation_with_password(operation, needs_password)
     }
@@ -736,6 +905,24 @@ impl App {
     fn exit(&mut self) -> Task<Message> {
         self.remove_temp_files();
         cosmic::iced::exit()
+    }
+
+    /// Turns the typed extraction folder into a path: `~` is the home folder and a
+    /// relative path is taken from the folder the archive is in.
+    fn resolve_destination(&self, entity: Entity, dest: &str) -> Option<PathBuf> {
+        let dest = dest.trim();
+        if dest.is_empty() {
+            return None;
+        }
+        let path = match dest.strip_prefix('~') {
+            Some(rest) => dirs::home_dir()?.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(dest),
+        };
+        if path.is_absolute() {
+            return Some(path);
+        }
+        let base = self.tab_model.data::<Tab>(entity)?.containing_dir();
+        Some(base.join(path))
     }
 
     /// Scrolls a tab's list back to the top.
@@ -894,11 +1081,61 @@ impl App {
                     } else {
                         fl!("choose-files-to-add")
                     };
-                    return file_chooser(Chooser::AddTo(entity), folders, true, title);
+                    let start = self.tab(Some(entity)).map(|(_, t)| t.containing_dir());
+                    return file_chooser(Chooser::AddTo(entity), folders, true, title, start);
                 }
             }
             Action::ClearRecents => self.set_recents(Vec::new()),
-            Action::Delete => {
+            Action::AddToSidebar => {
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && !tab.is_archive()
+                {
+                    // The selected folders, or the folder being browsed
+                    let mut dirs: Vec<PathBuf> = tab
+                        .selected()
+                        .filter(|i| i.is_dir)
+                        .filter_map(|i| i.fs_path.clone())
+                        .collect();
+                    if dirs.is_empty() && tab.selected_count() == 0 {
+                        dirs.push(tab.dir.clone());
+                    }
+                    let mut favorites = self.config.favorites.clone();
+                    for dir in dirs {
+                        let favorite = Favorite::from_path(dir);
+                        if !favorites.contains(&favorite) {
+                            favorites.push(favorite);
+                        }
+                    }
+                    if favorites != self.config.favorites {
+                        self.set_favorites(favorites);
+                    }
+                }
+            }
+            Action::Delete | Action::DeletePermanently => {
+                // Files in a folder: to the Trash, or for good after confirming
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && !tab.is_archive()
+                    && tab.is_ready()
+                {
+                    let paths = tab.selected_fs_paths();
+                    if paths.is_empty() {
+                        return Task::none();
+                    }
+                    if action == Action::DeletePermanently {
+                        return self.push_dialog(DialogPage::DeleteFiles { paths });
+                    }
+                    let since = crate::trash::now();
+                    return cosmic::task::future(async move {
+                        let moved = paths.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            crate::trash::move_to_trash(&moved)
+                        })
+                        .await
+                        .unwrap_or_else(|err| Err(err.to_string()));
+                        Message::Trashed(paths, since, result)
+                    });
+                }
+                // Items in an archive: always removed for good, so always confirmed
                 if let Some((_, tab)) = self.tab(Some(entity))
                     && tab.is_writable()
                 {
@@ -911,19 +1148,48 @@ impl App {
             Action::ExtractHere => {
                 if let Some((_, tab)) = self.tab(Some(entity))
                     && tab.is_ready()
+                    && (tab.is_archive() || tab.selected().any(|i| i.is_archive))
                 {
                     let dest = tab.containing_dir();
                     return self.extract(entity, dest);
                 }
             }
             Action::ExtractTo => {
-                if self.tab(Some(entity)).is_some_and(|(_, t)| t.is_ready()) {
-                    return file_chooser(
-                        Chooser::ExtractTo(entity),
-                        true,
-                        false,
-                        fl!("choose-destination"),
-                    );
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && tab.is_ready()
+                    && (tab.is_archive() || tab.selected().any(|i| i.is_archive))
+                {
+                    // Ask where, starting with the folder being browsed or the one the
+                    // archive is in
+                    let (title, whole) = if tab.is_archive() {
+                        match tab.selected_count() {
+                            0 => (fl!("extract-title", name = tab.title.clone()), true),
+                            items => (
+                                fl!(
+                                    "extract-items-title",
+                                    items = items,
+                                    name = tab.title.clone()
+                                ),
+                                false,
+                            ),
+                        }
+                    } else {
+                        let archives = tab.selected_archives();
+                        let title = match &archives[..] {
+                            [archive] => fl!("extract-title", name = tab_name(archive)),
+                            _ => fl!("extract-archives-title", items = archives.len()),
+                        };
+                        (title, true)
+                    };
+                    let dest = display_path(&tab.containing_dir());
+                    return self.push_dialog(DialogPage::Extract {
+                        entity,
+                        title,
+                        dest,
+                        layout: self.config.extract_layout,
+                        overwrite: self.config.overwrite,
+                        whole,
+                    });
                 }
             }
             Action::GoUp => return self.tab_message(Some(entity), tab::Message::GoUp),
@@ -935,7 +1201,14 @@ impl App {
             }
             Action::Open => return self.tab_message(Some(entity), tab::Message::Open),
             Action::OpenArchive => {
-                return file_chooser(Chooser::OpenArchives, false, true, fl!("choose-archive"));
+                let start = self.tab(Some(entity)).map(|(_, t)| t.containing_dir());
+                return file_chooser(
+                    Chooser::OpenArchives,
+                    false,
+                    true,
+                    fl!("choose-archive"),
+                    start,
+                );
             }
             Action::OpenRecent(index) => {
                 if let Some(path) = self.state.recent_archives.get(index).cloned() {
@@ -1946,6 +2219,7 @@ impl Application for App {
             ]);
 
         let seven_zip = sevenzip::find_binary(&flags.config.seven_zip_path);
+        let nav_model = places_model(&flags.config.favorites);
         let mut app = Self {
             core,
             about,
@@ -1956,7 +2230,7 @@ impl Application for App {
             key_binds: key_binds(),
             modifiers: Modifiers::empty(),
             tab_model: segmented_button::ModelBuilder::default().build(),
-            nav_model: places_model(),
+            nav_model,
             context_page: ContextPage::Details,
             dialog_pages: VecDeque::new(),
             dialog_text_input: widget::Id::new("Dialog Text Input"),
@@ -1968,6 +2242,7 @@ impl Application for App {
             pending: BTreeMap::new(),
             next_operation: 0,
             exit_when_idle: false,
+            watcher: None,
             app_themes: vec![fl!("match-desktop"), fl!("dark"), fl!("light")],
             layout_labels: ExtractLayout::ALL.iter().map(|l| l.label()).collect(),
             overwrite_labels: OverwriteMode::ALL.iter().map(|o| o.label()).collect(),
@@ -2028,6 +2303,48 @@ impl Application for App {
         (app, Task::batch(tasks))
     }
 
+    fn nav_context_menu(&self) -> Option<Vec<widget::menu::Tree<cosmic::Action<Message>>>> {
+        let menus = self
+            .nav_model
+            .iter()
+            .map(|id| {
+                let item = |label: String, action: NavMenuAction, enabled: bool| {
+                    if enabled {
+                        widget::menu::Item::Button(label, None, action)
+                    } else {
+                        widget::menu::Item::ButtonDisabled(label, None, action)
+                    }
+                };
+                vec![
+                    item(
+                        fl!("open-in-new-tab"),
+                        NavMenuAction::OpenInNewTab(id),
+                        true,
+                    ),
+                    widget::menu::Item::Divider,
+                    item(
+                        fl!("move-up"),
+                        NavMenuAction::MoveUp(id),
+                        self.nav_neighbor(id, true).is_some(),
+                    ),
+                    item(
+                        fl!("move-down"),
+                        NavMenuAction::MoveDown(id),
+                        self.nav_neighbor(id, false).is_some(),
+                    ),
+                    widget::menu::Item::Divider,
+                    item(fl!("remove-from-sidebar"), NavMenuAction::Remove(id), true),
+                    item(
+                        fl!("restore-default-places"),
+                        NavMenuAction::RestoreDefaults,
+                        self.config.favorites != Favorite::defaults(),
+                    ),
+                ]
+            })
+            .collect();
+        Some(widget::menu::nav_context(&HashMap::new(), menus))
+    }
+
     fn nav_model(&self) -> Option<&segmented_button::SingleSelectModel> {
         Some(&self.nav_model)
     }
@@ -2084,12 +2401,20 @@ impl Application for App {
             }
             Message::ChooseFiles(chooser, folders) => {
                 let title = match (chooser, folders) {
+                    (Chooser::ExtractTo(_), _) => fl!("choose-destination"),
                     (Chooser::CompressLocation, _) => fl!("choose-location"),
                     (_, true) => fl!("choose-folders-to-compress"),
                     (_, false) => fl!("choose-files-to-compress"),
                 };
-                let multiple = chooser != Chooser::CompressLocation;
-                return file_chooser(chooser, folders, multiple, title);
+                let multiple =
+                    !matches!(chooser, Chooser::CompressLocation | Chooser::ExtractTo(_));
+                // Start where the new archive will be saved, or the extraction would go
+                let start = match self.dialog_pages.front() {
+                    Some(DialogPage::NewArchive(page)) => Some(page.dest.clone()),
+                    Some(DialogPage::Extract { dest, .. }) => Some(PathBuf::from(dest)),
+                    _ => self.tab(None).map(|(_, t)| t.containing_dir()),
+                };
+                return file_chooser(chooser, folders, multiple, title, start);
             }
             Message::Chosen(chooser, paths) => match chooser {
                 Chooser::OpenArchives => {
@@ -2114,8 +2439,15 @@ impl Application for App {
                     }
                 }
                 Chooser::ExtractTo(entity) => {
-                    if let Some(dest) = paths.into_iter().next() {
-                        return self.extract(entity, dest);
+                    if let Some(chosen) = paths.into_iter().next() {
+                        // Browsing from the Extract dialog fills in its destination
+                        if let Some(DialogPage::Extract { dest, .. }) =
+                            self.dialog_pages.front_mut()
+                        {
+                            *dest = display_path(&chosen);
+                        } else {
+                            return self.extract(entity, chosen);
+                        }
                     }
                 }
                 Chooser::CompressSources => {
@@ -2152,7 +2484,11 @@ impl Application for App {
                 if config != self.config {
                     log::info!("update config");
                     let seven_zip_changed = config.seven_zip_path != self.config.seven_zip_path;
+                    let favorites_changed = config.favorites != self.config.favorites;
                     self.config = config;
+                    if favorites_changed {
+                        self.rebuild_places();
+                    }
                     self.apply_tab_options();
                     let mut tasks = vec![cosmic::command::set_theme(self.config.app_theme.theme())];
                     if seven_zip_changed {
@@ -2203,6 +2539,17 @@ impl Application for App {
                             }
                         }
                     }
+                    DialogPage::DeleteFiles { paths } => {
+                        let count = paths.len();
+                        return cosmic::task::future(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                crate::trash::delete_permanently(&paths)
+                            })
+                            .await
+                            .unwrap_or_else(|err| Err(err.to_string()));
+                            Message::DeletedPermanently(count, result)
+                        });
+                    }
                     DialogPage::Delete { entity, .. } => {
                         if let Some(tab) = self.tab_model.data::<Tab>(entity) {
                             let entries = tab.selected_command_paths();
@@ -2233,6 +2580,17 @@ impl Application for App {
                                 }
                             }
                             return self.operation(operation.with_password(password));
+                        }
+                    }
+                    DialogPage::Extract {
+                        entity,
+                        dest,
+                        layout,
+                        overwrite,
+                        ..
+                    } => {
+                        if let Some(dest) = self.resolve_destination(entity, &dest) {
+                            return self.extract_with(entity, dest, layout, overwrite);
                         }
                     }
                     DialogPage::Error { .. } => {}
@@ -2271,6 +2629,34 @@ impl Application for App {
                     if key_bind.matches(modifiers, &key, Some(&physical)) {
                         return self.handle_action(None, *action);
                     }
+                }
+            }
+            Message::NavMenu(action) => {
+                let mut favorites = self.config.favorites.clone();
+                match action {
+                    NavMenuAction::OpenInNewTab(id) => {
+                        if let Some(dir) = self.nav_model.data::<PathBuf>(id).cloned() {
+                            return self.open_folder(dir);
+                        }
+                    }
+                    NavMenuAction::MoveUp(id) | NavMenuAction::MoveDown(id) => {
+                        let up = matches!(action, NavMenuAction::MoveUp(_));
+                        if let Some((a, b)) = self.nav_neighbor(id, up)
+                            && a.max(b) < favorites.len()
+                        {
+                            favorites.swap(a, b);
+                            self.set_favorites(favorites);
+                        }
+                    }
+                    NavMenuAction::Remove(id) => {
+                        if let Some(&FavoriteIndex(i)) = self.nav_model.data::<FavoriteIndex>(id)
+                            && i < favorites.len()
+                        {
+                            favorites.remove(i);
+                            self.set_favorites(favorites);
+                        }
+                    }
+                    NavMenuAction::RestoreDefaults => self.set_favorites(Favorite::defaults()),
                 }
             }
             Message::LaunchUrl(url) => {
@@ -2316,6 +2702,52 @@ impl Application for App {
                             return self.error_dialog(err.to_string());
                         }
                     }
+                }
+            }
+            Message::FilesChanged(paths) => return self.files_changed(&paths),
+            Message::Trashed(paths, since, result) => match result {
+                // The folder watcher refreshes the list
+                Ok(()) => {
+                    let text = match &paths[..] {
+                        [path] => fl!("trashed-one", name = tab_name(path)),
+                        _ => fl!("trashed-many", items = paths.len()),
+                    };
+                    let toast = widget::Toast::new(text).action(fl!("undo"), move |_| {
+                        Message::UndoTrash(paths.clone(), since)
+                    });
+                    return self.toast(toast);
+                }
+                Err(err) => {
+                    return self.push_dialog(DialogPage::Error {
+                        title: fl!("trash-failed"),
+                        body: fl!("trash-failed-body", error = err),
+                    });
+                }
+            },
+            Message::UndoTrash(paths, since) => {
+                return cosmic::task::future(async move {
+                    let result =
+                        tokio::task::spawn_blocking(move || crate::trash::restore(&paths, since))
+                            .await
+                            .unwrap_or_else(|err| Err(err.to_string()));
+                    Message::Restored(result)
+                });
+            }
+            Message::Restored(result) => {
+                if let Err(err) = result {
+                    return self.error_dialog(err);
+                }
+            }
+            Message::DeletedPermanently(count, result) => match result {
+                Ok(_) => {
+                    return self.toast(widget::Toast::new(fl!("deleted-many", items = count)));
+                }
+                Err(err) => return self.error_dialog(err),
+            },
+            Message::Watcher(mut wrapper) => {
+                if let Some(watcher) = wrapper.watcher_opt.take() {
+                    self.watcher = Some(Watcher::new(watcher));
+                    self.update_watcher();
                 }
             }
             Message::Scanned(entity, dir, result) => {
@@ -2425,6 +2857,7 @@ impl Application for App {
                 if self.tab_model.data::<Tab>(entity).is_some() {
                     let position = self.tab_model.position(entity).unwrap_or(0);
                     self.tab_model.remove(entity);
+                    self.update_watcher();
                     let next = position.saturating_sub(1);
                     if let Some(next) = self.tab_model.entity_at(next) {
                         self.tab_model.activate(next);
@@ -2539,6 +2972,23 @@ impl Application for App {
                 }
                 dialog
             }
+            DialogPage::DeleteFiles { paths } => {
+                let body = match &paths[..] {
+                    [path] => fl!("delete-file-body", name = tab_name(path)),
+                    _ => fl!("delete-files-body", items = paths.len()),
+                };
+                widget::dialog()
+                    .title(fl!("delete-files-title", items = paths.len()))
+                    .icon(icon::from_name("dialog-warning").size(64))
+                    .body(body)
+                    .primary_action(
+                        widget::button::destructive(fl!("delete-button"))
+                            .on_press(Message::DialogComplete),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+            }
             DialogPage::Delete { entity, paths } => {
                 let name = self
                     .tab_model
@@ -2607,6 +3057,101 @@ impl Application for App {
                     .secondary_action(
                         widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
                     )
+            }
+            DialogPage::Extract {
+                entity,
+                title,
+                dest,
+                layout,
+                overwrite,
+                whole,
+            } => {
+                // Borrows the page, so the closure is Copy and can be used for every field
+                let update = move |f: &dyn Fn(&mut DialogPage)| {
+                    let mut page = page.clone();
+                    f(&mut page);
+                    Message::DialogUpdate(page)
+                };
+                let resolved = self.resolve_destination(*entity, dest);
+                let complete = resolved.as_ref().map(|_| Message::DialogComplete);
+                let layout_selected = ExtractLayout::ALL.iter().position(|l| l == layout);
+                let overwrite_selected = OverwriteMode::ALL.iter().position(|o| o == overwrite);
+
+                let mut dialog = widget::dialog()
+                    .title(title.clone())
+                    .icon(icon::from_name(Self::APP_ID).size(64))
+                    .primary_action(
+                        widget::button::suggested(fl!("extract")).on_press_maybe(complete.clone()),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+                    .control(
+                        widget::column::with_children([
+                            widget::text::heading(fl!("extract-to-label")).into(),
+                            widget::row::with_children([
+                                widget::text_input("", dest.as_str())
+                                    .id(self.dialog_text_input.clone())
+                                    .on_input(move |input| {
+                                        update(&|p: &mut DialogPage| {
+                                            if let DialogPage::Extract { dest, .. } = p {
+                                                dest.clone_from(&input);
+                                            }
+                                        })
+                                    })
+                                    .on_submit_maybe(complete.map(|m| move |_| m.clone()))
+                                    .into(),
+                                widget::button::standard(fl!("browse"))
+                                    .on_press(Message::ChooseFiles(
+                                        Chooser::ExtractTo(*entity),
+                                        true,
+                                    ))
+                                    .into(),
+                            ])
+                            .align_y(Alignment::Center)
+                            .spacing(space_xxs)
+                            .into(),
+                        ])
+                        .spacing(space_xxs),
+                    );
+                if *whole {
+                    dialog = dialog.control(
+                        widget::column::with_children([
+                            widget::text::heading(fl!("extract-layout")).into(),
+                            Element::from(widget::dropdown(
+                                &self.layout_labels,
+                                layout_selected,
+                                |i| i,
+                            ))
+                            .map(move |index| {
+                                update(&|p: &mut DialogPage| {
+                                    if let DialogPage::Extract { layout, .. } = p {
+                                        *layout = ExtractLayout::ALL[index];
+                                    }
+                                })
+                            }),
+                        ])
+                        .spacing(space_xxs),
+                    );
+                }
+                dialog.control(
+                    widget::column::with_children([
+                        widget::text::heading(fl!("existing-items")).into(),
+                        Element::from(widget::dropdown(
+                            &self.overwrite_labels,
+                            overwrite_selected,
+                            |i| i,
+                        ))
+                        .map(move |index| {
+                            update(&|p: &mut DialogPage| {
+                                if let DialogPage::Extract { overwrite, .. } = p {
+                                    *overwrite = OverwriteMode::ALL[index];
+                                }
+                            })
+                        }),
+                    ])
+                    .spacing(space_xxs),
+                )
             }
             DialogPage::Error { title, body } => widget::dialog()
                 .title(title.clone())
@@ -2830,6 +3375,7 @@ impl Application for App {
                 }
                 _ => None,
             }),
+            watcher::subscription(),
             Config::subscription().map(|update| {
                 if !update.errors.is_empty() {
                     log::info!(

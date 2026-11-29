@@ -43,6 +43,88 @@ impl AppTheme {
     }
 }
 
+/// A place in the sidebar.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Favorite {
+    Home,
+    Desktop,
+    Documents,
+    Downloads,
+    Music,
+    Pictures,
+    Videos,
+    Root,
+    Path(PathBuf),
+}
+
+impl Favorite {
+    pub fn defaults() -> Vec<Self> {
+        vec![
+            Self::Home,
+            Self::Desktop,
+            Self::Documents,
+            Self::Downloads,
+            Self::Music,
+            Self::Pictures,
+            Self::Videos,
+            Self::Root,
+        ]
+    }
+
+    /// The well-known place for `path`, so adding ~/Music gives the Music entry.
+    pub fn from_path(path: PathBuf) -> Self {
+        Self::defaults()
+            .into_iter()
+            .find(|fav| fav.path().as_ref() == Some(&path))
+            .unwrap_or(Self::Path(path))
+    }
+
+    pub fn path(&self) -> Option<PathBuf> {
+        match self {
+            Self::Home => dirs::home_dir(),
+            Self::Desktop => dirs::desktop_dir(),
+            Self::Documents => dirs::document_dir(),
+            Self::Downloads => dirs::download_dir(),
+            Self::Music => dirs::audio_dir(),
+            Self::Pictures => dirs::picture_dir(),
+            Self::Videos => dirs::video_dir(),
+            Self::Root => Some(PathBuf::from("/")),
+            Self::Path(path) => Some(path.clone()),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Home => fl!("home"),
+            Self::Desktop => fl!("desktop"),
+            Self::Documents => fl!("documents"),
+            Self::Downloads => fl!("downloads"),
+            Self::Music => fl!("music"),
+            Self::Pictures => fl!("pictures"),
+            Self::Videos => fl!("videos"),
+            Self::Root => fl!("filesystem"),
+            Self::Path(path) => path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+        }
+    }
+
+    pub const fn icon_name(&self) -> &'static str {
+        match self {
+            Self::Home => "user-home-symbolic",
+            Self::Desktop => "user-desktop-symbolic",
+            Self::Documents => "folder-documents-symbolic",
+            Self::Downloads => "folder-download-symbolic",
+            Self::Music => "folder-music-symbolic",
+            Self::Pictures => "folder-pictures-symbolic",
+            Self::Videos => "folder-videos-symbolic",
+            Self::Root => "drive-harddisk-system-symbolic",
+            Self::Path(_) => "folder-symbolic",
+        }
+    }
+}
+
 /// Where the contents of a whole archive end up when it is extracted.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ExtractLayout {
@@ -104,6 +186,8 @@ pub struct Config {
     pub compression_level: CompressionLevel,
     /// Path or name of the 7-Zip binary. Empty means detect automatically.
     pub seven_zip_path: String,
+    /// The places in the sidebar, in order.
+    pub favorites: Vec<Favorite>,
 }
 
 impl Default for Config {
@@ -120,6 +204,7 @@ impl Default for Config {
             default_format: ArchiveFormat::Zip,
             compression_level: CompressionLevel::Normal,
             seven_zip_path: String::new(),
+            favorites: Favorite::defaults(),
         }
     }
 }

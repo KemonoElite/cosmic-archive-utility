@@ -21,6 +21,8 @@ mod mime_icon;
 pub mod operation;
 pub mod sevenzip;
 mod tab;
+mod trash;
+mod watcher;
 
 //TODO: translate, add more levels?
 pub fn format_size(size: u64) -> String {

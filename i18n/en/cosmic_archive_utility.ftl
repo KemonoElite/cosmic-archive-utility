@@ -245,3 +245,43 @@ open-as-archive = Open as Archive
 open-in-new-tab = Open in New Tab
 read-only-nested = Archives inside archives open read-only
 files-locked = The files in this archive are password protected.
+select = Select
+
+# Extract dialog
+extract-title = Extract “{$name}”
+extract-items-title = Extract {$items} {$items ->
+    [one] item
+    *[other] items
+  } from “{$name}”
+extract-archives-title = Extract {$items} archives
+extract-to-label = Extract to
+browse = Browse…
+
+# Deleting files on disk
+move-to-trash = Move to Trash
+delete-permanently = Delete Permanently…
+undo = Undo
+trashed-one = Moved “{$name}” to the Trash
+trashed-many = Moved {$items} items to the Trash
+trash-failed = Could not move to the Trash
+trash-failed-body = {$error}
+
+    Use Delete Permanently (Shift+Delete) to delete without the Trash.
+delete-files-title = Delete {$items} {$items ->
+    [one] item
+    *[other] items
+  } permanently?
+delete-file-body = “{$name}” will be deleted right away, without going to the Trash. This can not be undone.
+delete-files-body = {$items} items will be deleted right away, without going to the Trash. This can not be undone.
+deleted-many = Deleted {$items} {$items ->
+    [one] item
+    *[other] items
+  }
+
+# Sidebar
+add-to-sidebar = Add to Sidebar
+add-current-to-sidebar = Add This Folder to Sidebar
+remove-from-sidebar = Remove from Sidebar
+restore-default-places = Restore Default Places
+move-up = Move Up
+move-down = Move Down

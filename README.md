@@ -35,6 +35,18 @@ context drawers, dialogs, toasts and a progress footer.
   file list is encrypted show a full unlock page instead.
 - **Split archives stay together**: extracting one volume of a set (`.rar` / `.r00…`,
   `.part1.rar…`, `.7z.001…`) from inside an archive extracts every volume.
+- **Delete files** in a folder: select one or many (Ctrl/Shift+click, Ctrl+A) and press
+  Delete or use **Move to Trash** in the right-click menu. They go to the same Trash as in
+  COSMIC Files, and the notification has an **Undo** button. **Delete Permanently…**
+  (Shift+Delete) skips the Trash after asking you to confirm.
+- **Edit the sidebar**: right-click a folder and pick **Add to Sidebar** (or right-click an
+  empty spot for **Add This Folder to Sidebar**). Right-click a sidebar entry to
+  **Remove from Sidebar**, move it up or down, open it in a new tab, or
+  **Restore Default Places**. The list is saved in the app's settings.
+- **Live updates**: folders refresh by themselves when files are added, removed, renamed or
+  changed by other programs, keeping your selection and scroll position. If the folder you
+  are in is deleted, the tab moves to the nearest folder that still exists. An open archive
+  is read again when another program changes it.
 - **Work on files in a folder**: select files and folders and press **Add** to put them in a
   new archive; select archives to **Extract**, **Extract Here** or **Test** them. Other files
   open with their default application, or with "Open as Archive".
@@ -45,8 +57,11 @@ context drawers, dialogs, toasts and a progress footer.
 - **Browse like a folder**: breadcrumbs, sortable Name / Size / Packed / Modified columns,
   folders first, natural sorting (`file2` before `file10`), multi-select with Ctrl and Shift,
   and a recursive search across the whole archive.
-- **Extract** the whole archive or the selection, to a folder of your choice or next to the
-  archive. "Create a folder when needed" avoids both clutter and needless nesting; existing
+- **Extract** the whole archive or the selection. Like 7-Zip, **Extract** opens a dialog with
+  the destination already set to the folder you are browsing (for an archive, the folder it
+  is in; for an archive inside an archive, the outer archive's folder). Edit the path, type a
+  relative one or `~/…`, or press **Browse…**; the folder layout and conflict handling can
+  be changed for that one extraction. **Extract Here** skips the dialog. "Create a folder when needed" avoids both clutter and needless nesting; existing
   items can be kept (renamed), replaced or skipped.
 - **Open a file** straight from the archive with its default application (double-click).
 - **Edit** 7z, zip, tar and wim archives: add files or folders (into the folder you are
@@ -130,7 +145,8 @@ Paths may also be `file://` URIs.
 | Ctrl+O / Ctrl+N | Open archive / New archive |
 | Ctrl+E / Ctrl+Shift+E | Extract to… / Extract here |
 | Ctrl+Shift+A | Add files to the archive, or the selection to a new archive |
-| F2 / Delete | Rename / Delete |
+| F2 / Delete | Rename / Delete (in a folder: move to Trash) |
+| Shift+Delete | Delete permanently, after confirming |
 | Enter, Backspace, Alt+Up | Open item, go up (out of an archive at its top level) |
 | Ctrl+Enter | Open folder or archive in a new tab |
 | Ctrl+L | Type a location |
@@ -172,7 +188,7 @@ Settings are stored with cosmic-config in
 `~/.config/cosmic/io.github.KemonoElite.ArchiveUtility/v1/` and can be changed in the
 Settings drawer: theme, single click, folders first, extraction layout, what to do with
 existing items, showing extracted files, default format and compression, and the 7-Zip
-program. The 7-Zip binary is looked up in this order: the Settings value,
+program. The sidebar places are kept in the `favorites` file there. The 7-Zip binary is looked up in this order: the Settings value,
 `$ARCHIVE_UTILITY_7ZZ`, the path baked in at build time (`ARCHIVE_UTILITY_7ZZ` when
 compiling), then `7zz` and `7z` in `$PATH`.
 
@@ -193,6 +209,8 @@ The layout follows COSMIC Files, so its conventions carry over.
 | `src/config.rs` | `Config` and `State` (`CosmicConfigEntry`) | `src/config.rs` |
 | `src/localize.rs`, `i18n/` | Fluent translations and the `fl!` macro | same |
 | `src/mime_icon.rs` | Icons from shared-mime-info | `src/mime_icon.rs` |
+| `src/trash.rs` | Move to Trash, undo, delete permanently (`trash` crate, freedesktop Trash) | `src/trash/` (gvfs) |
+| `src/watcher.rs` | Debounced `notify` watcher for the folders tabs show | `src/app.rs` (watcher subscription) |
 | `src/dnd.rs` | Dropped `text/uri-list` | `src/clipboard.rs` |
 | `src/operation.rs` | Extract, open, create, add, delete, rename, test | `src/operation/` |
 | `src/sevenzip.rs` | Runs `7zz`: listing parser, progress parser, pipes, cancellation, errors | (new) |

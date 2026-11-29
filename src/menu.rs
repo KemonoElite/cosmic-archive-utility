@@ -51,6 +51,7 @@ fn folder_context_menu(tab: &Tab, children: &mut Vec<menu::Item<TabAction, Strin
 
     if selected == 0 {
         children.push(item(fl!("new-archive"), Action::NewArchive));
+        children.push(item(fl!("add-current-to-sidebar"), Action::AddToSidebar));
         children.push(menu::Item::Divider);
         children.push(item(fl!("select-all"), Action::SelectAll));
         children.push(menu::Item::CheckBox(
@@ -74,6 +75,9 @@ fn folder_context_menu(tab: &Tab, children: &mut Vec<menu::Item<TabAction, Strin
     if selected_archives + selected_dirs > 0 {
         children.push(item(fl!("open-in-new-tab"), Action::OpenInNewTab));
     }
+    if selected_dirs > 0 {
+        children.push(item(fl!("add-to-sidebar"), Action::AddToSidebar));
+    }
     children.push(menu::Item::Divider);
     if selected_archives > 0 {
         children.push(item(fl!("extract-to"), Action::ExtractTo));
@@ -82,6 +86,9 @@ fn folder_context_menu(tab: &Tab, children: &mut Vec<menu::Item<TabAction, Strin
         children.push(menu::Item::Divider);
     }
     children.push(item(fl!("add-to-archive"), Action::AddFiles));
+    children.push(menu::Item::Divider);
+    children.push(item(fl!("move-to-trash"), Action::Delete));
+    children.push(item(fl!("delete-permanently"), Action::DeletePermanently));
     children.push(menu::Item::Divider);
     children.push(item(fl!("show-details"), Action::ToggleDetails));
 }
@@ -241,10 +248,23 @@ pub fn menu_bar<'a>(
                             Action::Rename,
                             writable && selected == 1,
                         ),
+                        if in_archive {
+                            menu_button_optional(
+                                fl!("delete"),
+                                Action::Delete,
+                                writable && selected > 0,
+                            )
+                        } else {
+                            menu_button_optional(
+                                fl!("move-to-trash"),
+                                Action::Delete,
+                                ready && selected > 0,
+                            )
+                        },
                         menu_button_optional(
-                            fl!("delete"),
-                            Action::Delete,
-                            writable && selected > 0,
+                            fl!("delete-permanently"),
+                            Action::DeletePermanently,
+                            ready && !in_archive && selected > 0,
                         ),
                         menu::Item::Divider,
                         menu_button_optional(fl!("select-all"), Action::SelectAll, ready),

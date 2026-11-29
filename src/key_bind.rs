@@ -46,6 +46,7 @@ pub fn key_binds() -> HashMap<KeyBind, Action> {
     bind!([Ctrl, Shift], Key::Character("a".into()), AddFiles);
     bind!([], Key::Named(Named::F2), Rename);
     bind!([], Key::Named(Named::Delete), Delete);
+    bind!([Shift], Key::Named(Named::Delete), DeletePermanently);
     bind!([Ctrl], Key::Character("h".into()), ToggleShowHidden);
     bind!([Ctrl], Key::Character("l".into()), EditLocation);
     bind!([Ctrl], Key::Character("i".into()), ToggleDetails);
