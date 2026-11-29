@@ -188,6 +188,8 @@ pub struct Config {
     pub seven_zip_path: String,
     /// The places in the sidebar, in order.
     pub favorites: Vec<Favorite>,
+    /// Order and widths of the item list's columns.
+    pub columns: Vec<crate::tab::Column>,
 }
 
 impl Default for Config {
@@ -205,6 +207,7 @@ impl Default for Config {
             compression_level: CompressionLevel::Normal,
             seven_zip_path: String::new(),
             favorites: Favorite::defaults(),
+            columns: crate::tab::Column::defaults(),
         }
     }
 }

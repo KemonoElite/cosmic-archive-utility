@@ -47,6 +47,10 @@ context drawers, dialogs, toasts and a progress footer.
   Entries of an archive, nested ones included, are extracted to a temporary folder that is
   deleted afterwards. MD5, XXH64, SHA-384, SHA-512 and SHA3-256 need a recent 7-Zip (the
   `_7zz` in nixpkgs has them).
+- **Arrange the columns**: drag the line between two headings to resize the column on
+  its left, or drag a heading to move its column (Size before Name, for example).
+  Clicking a heading still sorts by it. The layout is shared by all tabs and saved;
+  **View → Reset Columns** restores the default.
 - **Edit the sidebar**: right-click a folder and pick **Add to Sidebar** (or right-click an
   empty spot for **Add This Folder to Sidebar**). Right-click a sidebar entry to
   **Remove from Sidebar**, move it up or down, open it in a new tab, or
@@ -196,7 +200,7 @@ Settings are stored with cosmic-config in
 `~/.config/cosmic/io.github.KemonoElite.ArchiveUtility/v1/` and can be changed in the
 Settings drawer: theme, single click, folders first, extraction layout, what to do with
 existing items, showing extracted files, default format and compression, and the 7-Zip
-program. The sidebar places are kept in the `favorites` file there. The 7-Zip binary is looked up in this order: the Settings value,
+program. The sidebar places are kept in the `favorites` file there, and the list's column order and widths in `columns`. The 7-Zip binary is looked up in this order: the Settings value,
 `$ARCHIVE_UTILITY_7ZZ`, the path baked in at build time (`ARCHIVE_UTILITY_7ZZ` when
 compiling), then `7zz` and `7z` in `$PATH`.
 

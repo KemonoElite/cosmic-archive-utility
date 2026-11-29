@@ -28,7 +28,7 @@ use crate::folder::{self, FsEntry};
 use crate::key_bind::key_binds;
 use crate::operation::{OpenTarget, Operation, Outcome};
 use crate::sevenzip::{self, Controller};
-use crate::tab::{self, Heading, Tab};
+use crate::tab::{self, Column, Heading, Tab};
 use crate::watcher::{self, Watcher, WatcherWrapper};
 use crate::{fl, format_size, menu};
 
@@ -71,6 +71,7 @@ pub enum Action {
     Quit,
     Reload,
     Rename,
+    ResetColumns,
     SearchActivate,
     SelectAll,
     SetSort(Heading, bool),
@@ -539,7 +540,8 @@ impl App {
         self.insert_tab(tab)
     }
 
-    fn insert_tab(&mut self, tab: Tab) -> Task<Message> {
+    fn insert_tab(&mut self, mut tab: Tab) -> Task<Message> {
+        tab.columns = Column::validate(&self.config.columns);
         let entity = self.tab_model.insert().data(tab).closable().activate().id();
         self.sync_tab_header(entity);
         Task::batch([
@@ -1102,6 +1104,10 @@ impl App {
                 }
             }
             Action::ClearRecents => self.set_recents(Vec::new()),
+            Action::ResetColumns => {
+                config_set!(self, columns, Column::defaults());
+                self.apply_tab_options();
+            }
             Action::Checksum(method) => return self.checksum(entity, method),
             Action::AddToSidebar => {
                 if let Some((_, tab)) = self.tab(Some(entity))
@@ -1393,6 +1399,10 @@ impl App {
                     self.config.single_click,
                     self.config.show_hidden,
                 );
+                // A tab whose columns are being dragged has the newest ones
+                if tab.column_drag.is_none() {
+                    tab.columns = Column::validate(&self.config.columns);
+                }
             }
         }
     }
@@ -1417,6 +1427,10 @@ impl App {
                     tasks.push(self.handle_action(Some(entity), action))
                 }
                 tab::Command::OpenEntry(path) => tasks.push(self.open_entry(entity, &path)),
+                tab::Command::SaveColumns(columns) => {
+                    config_set!(self, columns, columns);
+                    self.apply_tab_options();
+                }
                 tab::Command::Reload => tasks.push(self.load_tab(entity)),
                 tab::Command::OpenNested(path) => tasks.push(self.open_nested(entity, &path)),
                 tab::Command::OpenFile(path) => open_path(&path),
@@ -3628,6 +3642,24 @@ impl Application for App {
                 Message::Config(update.config)
             }),
         ];
+
+        // Follow the pointer anywhere in the window while a column is dragged
+        if self
+            .tab(None)
+            .is_some_and(|(_, tab)| tab.column_drag.is_some())
+        {
+            subscriptions.push(event::listen_with(
+                |event, _status, _window_id| match event {
+                    Event::Mouse(cosmic::iced::mouse::Event::CursorMoved { position }) => Some(
+                        Message::TabMessage(None, tab::Message::ColumnDragMove(position.x)),
+                    ),
+                    Event::Mouse(cosmic::iced::mouse::Event::ButtonReleased(
+                        cosmic::iced::mouse::Button::Left,
+                    )) => Some(Message::TabMessage(None, tab::Message::ColumnDragEnd)),
+                    _ => None,
+                },
+            ));
+        }
 
         // Redraw the progress footer while 7-Zip is working
         if !self.pending.is_empty() {

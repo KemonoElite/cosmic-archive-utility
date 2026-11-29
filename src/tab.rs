@@ -7,13 +7,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::keyboard::Modifiers;
 use cosmic::iced::widget::rule;
 use cosmic::iced::widget::scrollable::Viewport;
-use cosmic::iced::{Alignment, Color, Length, Size};
+use cosmic::iced::{Alignment, Color, Length, Size, mouse};
 use cosmic::widget::menu::key_bind::KeyBind;
 use cosmic::widget::{self, icon};
 use cosmic::{Element, cosmic_theme, theme};
+use serde::{Deserialize, Serialize};
 
 use crate::app::Action;
 use crate::archive::{ArchiveTree, Listing, file_name, join, parent};
@@ -31,12 +33,89 @@ const MODIFIED_WIDTH: f32 = 160.0;
 /// Rows rendered above and below the visible part of the list.
 const OVERSCAN_ROWS: usize = 8;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Heading {
     Name,
     Size,
     Packed,
     Modified,
+}
+
+/// Room between two columns. The header's resize handles sit in it.
+const COLUMN_GAP: f32 = 8.0;
+/// How far the pointer moves before a press on a heading becomes a drag.
+const DRAG_THRESHOLD: f32 = 4.0;
+
+/// A column of the item list, in the order and width the user chose.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Column {
+    pub heading: Heading,
+    /// Width in pixels. None takes the room the other columns leave.
+    pub width: Option<u16>,
+}
+
+impl Column {
+    pub fn defaults() -> Vec<Self> {
+        vec![
+            Self {
+                heading: Heading::Name,
+                width: None,
+            },
+            Self {
+                heading: Heading::Size,
+                width: Some(SIZE_WIDTH as u16),
+            },
+            Self {
+                heading: Heading::Packed,
+                width: Some(PACKED_WIDTH as u16),
+            },
+            Self {
+                heading: Heading::Modified,
+                width: Some(MODIFIED_WIDTH as u16),
+            },
+        ]
+    }
+
+    const fn min_width(heading: Heading) -> f32 {
+        match heading {
+            Heading::Name => 120.0,
+            _ => 60.0,
+        }
+    }
+
+    /// Every column once, whatever an older or hand-edited config holds.
+    pub fn validate(columns: &[Self]) -> Vec<Self> {
+        let mut valid: Vec<Self> = Vec::with_capacity(4);
+        for column in columns {
+            if !valid.iter().any(|c| c.heading == column.heading) {
+                valid.push(*column);
+            }
+        }
+        for column in Self::defaults() {
+            if !valid.iter().any(|c| c.heading == column.heading) {
+                valid.push(column);
+            }
+        }
+        valid
+    }
+}
+
+/// What a press on the header started.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ColumnDragKind {
+    /// Dragging the handle on the right of a column.
+    Resize(Heading),
+    /// Dragging a heading to another place. A press without a drag sorts.
+    Move(Heading),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ColumnDrag {
+    pub kind: ColumnDragKind,
+    /// Pointer position the drag is measured from. Set by the first move.
+    origin: Option<f32>,
+    start_width: f32,
+    moved: bool,
 }
 
 /// What a tab shows.
@@ -122,6 +201,10 @@ pub enum Message {
     SelectAll,
     SetSort(Heading, bool),
     ToggleSort(Heading),
+    ColumnPress(ColumnDragKind),
+    /// The pointer moved during a column drag, to this x in the window.
+    ColumnDragMove(f32),
+    ColumnDragEnd,
     Surface(cosmic::surface::Action<Message>),
 }
 
@@ -146,6 +229,8 @@ pub enum Command {
     /// Check a password against the archive's encrypted files.
     CheckPassword(String),
     ScrollTo(f32),
+    /// The columns were resized or moved: remember them for all tabs.
+    SaveColumns(Vec<Column>),
     Surface(cosmic::surface::Action<Message>),
 }
 
@@ -191,6 +276,11 @@ pub struct Tab {
     anchor: Option<usize>,
     hovered: Option<usize>,
     viewport: Option<(f32, f32)>,
+    /// The list columns, shared by all tabs through the config.
+    pub columns: Vec<Column>,
+    pub column_drag: Option<ColumnDrag>,
+    /// Width of the header the last time it was drawn, to lay columns out in updates.
+    list_width: std::cell::Cell<f32>,
 }
 
 impl Tab {
@@ -228,6 +318,9 @@ impl Tab {
             anchor: None,
             hovered: None,
             viewport: None,
+            columns: Column::defaults(),
+            column_drag: None,
+            list_width: std::cell::Cell::new(800.0),
         }
     }
 
@@ -253,6 +346,113 @@ impl Tab {
         let mut tab = Self::empty(folders_first, single_click, show_hidden);
         tab.set_archive(path);
         tab
+    }
+
+    fn toggle_sort(&mut self, heading: Heading) {
+        self.sort = if self.sort.0 == heading {
+            (heading, !self.sort.1)
+        } else {
+            // Sizes and dates read best largest and newest first
+            (heading, heading == Heading::Name)
+        };
+        self.sort_items();
+    }
+
+    /// The columns shown in a header `available` wide, with their widths, and
+    /// whether the list is too narrow for more than the name and size.
+    fn column_layout(&self, available: f32) -> (bool, Vec<(Heading, f32)>) {
+        // Narrow windows show the name and size only, whatever the column widths
+        let condensed = available < NAME_MIN_WIDTH + SIZE_WIDTH + PACKED_WIDTH + MODIFIED_WIDTH;
+        let visible: Vec<Column> = self
+            .columns
+            .iter()
+            .filter(|c| match c.heading {
+                Heading::Name | Heading::Size => true,
+                Heading::Packed => !condensed && self.is_archive(),
+                Heading::Modified => !condensed,
+            })
+            .copied()
+            .collect();
+        let gaps = COLUMN_GAP * visible.len().saturating_sub(1) as f32;
+        let fixed: f32 = visible.iter().filter_map(|c| c.width).map(f32::from).sum();
+        let flexible = visible.iter().filter(|c| c.width.is_none()).count().max(1);
+        let share = (available - gaps - fixed) / flexible as f32;
+        let mut widths: Vec<(Heading, f32)> = visible
+            .iter()
+            .map(|c| {
+                let width = c.width.map_or(share, f32::from);
+                (c.heading, width.max(Column::min_width(c.heading)))
+            })
+            .collect();
+
+        // Too wide for the window: shrink the last column, which fills the rest of
+        // the row, then the name, then the others from the right, never below their
+        // minimum
+        let mut overflow = widths.iter().map(|(_, w)| w).sum::<f32>() + gaps - available;
+        let order = widths
+            .len()
+            .checked_sub(1)
+            .into_iter()
+            .chain(widths.iter().position(|(h, _)| *h == Heading::Name))
+            .chain((0..widths.len()).rev());
+        for i in order {
+            if overflow <= 0.0 {
+                break;
+            }
+            let (heading, width) = &mut widths[i];
+            let spare = (*width - Column::min_width(*heading)).max(0.0);
+            let cut = spare.min(overflow);
+            *width -= cut;
+            overflow -= cut;
+        }
+        (condensed, widths)
+    }
+
+    fn column_drag_move(&mut self, x: f32) {
+        let Some(drag) = &mut self.column_drag else {
+            return;
+        };
+        let origin = *drag.origin.get_or_insert(x);
+        let delta = x - origin;
+        if !drag.moved && delta.abs() < DRAG_THRESHOLD {
+            return;
+        }
+        drag.moved = true;
+        let drag = *drag;
+        match drag.kind {
+            ColumnDragKind::Resize(heading) => {
+                let width = (drag.start_width + delta).clamp(Column::min_width(heading), 2000.0);
+                if let Some(column) = self.columns.iter_mut().find(|c| c.heading == heading) {
+                    column.width = Some(width.round() as u16);
+                }
+            }
+            ColumnDragKind::Move(heading) => {
+                // Swap with a neighbour once the heading is dragged past its middle
+                let (_, layout) = self.column_layout(self.list_width.get());
+                let Some(pos) = layout.iter().position(|(h, _)| *h == heading) else {
+                    return;
+                };
+                let neighbour = if delta > 0.0 {
+                    layout.get(pos + 1)
+                } else {
+                    pos.checked_sub(1).and_then(|p| layout.get(p))
+                };
+                let Some(&(other, width)) = neighbour else {
+                    return;
+                };
+                let step = width + COLUMN_GAP;
+                if delta.abs() > step / 2.0 {
+                    let a = self.columns.iter().position(|c| c.heading == heading);
+                    let b = self.columns.iter().position(|c| c.heading == other);
+                    if let (Some(a), Some(b)) = (a, b) {
+                        self.columns.swap(a, b);
+                    }
+                    if let Some(drag) = &mut self.column_drag {
+                        drag.origin = Some(origin + step.copysign(delta));
+                    }
+                }
+            }
+        }
     }
 
     /// Forgets the scroll position; the caller scrolls the list back to the top.
@@ -1007,14 +1207,45 @@ impl Tab {
                 self.sort = (heading, ascending);
                 self.sort_items();
             }
-            Message::ToggleSort(heading) => {
-                self.sort = if self.sort.0 == heading {
-                    (heading, !self.sort.1)
-                } else {
-                    // Sizes and dates read best largest and newest first
-                    (heading, heading == Heading::Name)
+            Message::ToggleSort(heading) => self.toggle_sort(heading),
+            Message::ColumnPress(kind) => {
+                let (_, layout) = self.column_layout(self.list_width.get());
+                let start_width = match kind {
+                    ColumnDragKind::Resize(heading) => {
+                        // Keep the name as wide as it is now, so the handle follows
+                        // the pointer and the last column gives up the room
+                        for column in &mut self.columns {
+                            if column.width.is_none()
+                                && let Some((_, w)) =
+                                    layout.iter().find(|(h, _)| *h == column.heading)
+                            {
+                                column.width = Some(w.round() as u16);
+                            }
+                        }
+                        layout
+                            .iter()
+                            .find(|(h, _)| *h == heading)
+                            .map_or(0.0, |(_, w)| *w)
+                    }
+                    ColumnDragKind::Move(_) => 0.0,
                 };
-                self.sort_items();
+                self.column_drag = Some(ColumnDrag {
+                    kind,
+                    origin: None,
+                    start_width,
+                    moved: false,
+                });
+            }
+            Message::ColumnDragMove(x) => self.column_drag_move(x),
+            Message::ColumnDragEnd => {
+                if let Some(drag) = self.column_drag.take() {
+                    if drag.moved {
+                        commands.push(Command::SaveColumns(self.columns.clone()));
+                    } else if let ColumnDragKind::Move(heading) = drag.kind {
+                        // A click on a heading
+                        self.toggle_sort(heading);
+                    }
+                }
             }
             Message::Surface(action) => commands.push(Command::Surface(action)),
         }
@@ -1250,7 +1481,17 @@ impl Tab {
         row.into()
     }
 
-    fn heading_view(&self, condensed: bool) -> Element<'_, Message> {
+    /// The label of a column's heading.
+    fn heading_label(heading: Heading) -> String {
+        match heading {
+            Heading::Name => fl!("name"),
+            Heading::Size => fl!("size"),
+            Heading::Packed => fl!("packed"),
+            Heading::Modified => fl!("modified"),
+        }
+    }
+
+    fn heading_view(&self, layout: &[(Heading, f32)]) -> Element<'_, Message> {
         let cosmic_theme::Spacing {
             space_xxxs,
             space_xxs,
@@ -1259,113 +1500,172 @@ impl Tab {
             ..
         } = theme::spacing();
         let (sort_heading, ascending) = self.sort;
-        let heading_item =
-            |name: String, width: Length, heading: Heading| -> Element<'_, Message> {
-                let mut row = widget::row::with_capacity(2)
-                    .align_y(Alignment::Center)
-                    .spacing(space_xxxs)
-                    .width(width);
-                row = row.push(widget::text::heading(name));
-                if sort_heading == heading {
-                    row = row.push(
-                        icon::from_name(if ascending {
-                            "pan-down-symbolic"
-                        } else {
-                            "pan-up-symbolic"
-                        })
-                        .size(16)
-                        .icon(),
-                    );
-                }
-                widget::mouse_area(row)
-                    .on_press(Message::ToggleSort(heading))
-                    .into()
-            };
+        let dragged = match self.column_drag {
+            Some(ColumnDrag {
+                kind: ColumnDragKind::Move(heading),
+                moved: true,
+                ..
+            }) => Some(heading),
+            _ => None,
+        };
+        let height = f32::from(space_m + 4);
 
-        let mut row = widget::row::with_capacity(5)
+        let mut row = widget::row::with_capacity(layout.len() * 2)
             .align_y(Alignment::Center)
-            .spacing(space_xxs)
-            .height(Length::Fixed(f32::from(space_m + 4)))
+            .height(Length::Fixed(height))
             .padding([0, space_s + space_xxs]);
-        // Leave room for the icon column
-        row = row.push(widget::space::horizontal().width(Length::Fixed(f32::from(ICON_SIZE))));
-        row = row.push(heading_item(fl!("name"), Length::Fill, Heading::Name));
-        row = row.push(heading_item(
-            fl!("size"),
-            Length::Fixed(SIZE_WIDTH),
-            Heading::Size,
-        ));
-        if !condensed {
-            if self.is_archive() {
-                row = row.push(heading_item(
-                    fl!("packed"),
-                    Length::Fixed(PACKED_WIDTH),
-                    Heading::Packed,
-                ));
+        for (i, &(heading, width)) in layout.iter().enumerate() {
+            let last = i + 1 == layout.len();
+            let mut label = widget::row::with_capacity(3)
+                .align_y(Alignment::Center)
+                .spacing(space_xxxs);
+            if heading == Heading::Name {
+                // Over the icons
+                label = label.push(
+                    widget::space::horizontal()
+                        .width(Length::Fixed(f32::from(ICON_SIZE + space_xxs - space_xxxs))),
+                );
             }
-            row = row.push(heading_item(
-                fl!("modified"),
-                Length::Fixed(MODIFIED_WIDTH),
-                Heading::Modified,
-            ));
+            let mut text = widget::text::heading(Self::heading_label(heading))
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+            if dragged == Some(heading) {
+                text = text.class(theme::Text::Accent);
+            }
+            label = label.push(text);
+            if sort_heading == heading {
+                label = label.push(
+                    icon::from_name(if ascending {
+                        "pan-down-symbolic"
+                    } else {
+                        "pan-up-symbolic"
+                    })
+                    .size(16)
+                    .icon(),
+                );
+            }
+            let cell = widget::container(label)
+                .width(if last {
+                    Length::Fill
+                } else {
+                    Length::Fixed(width)
+                })
+                .height(Length::Fill)
+                .align_y(Alignment::Center)
+                .clip(true);
+            // Click to sort, drag to move the column
+            row = row.push(
+                widget::mouse_area(cell)
+                    .on_press(Message::ColumnPress(ColumnDragKind::Move(heading)))
+                    .on_release(Message::ColumnDragEnd)
+                    .interaction(if dragged == Some(heading) {
+                        mouse::Interaction::Grabbing
+                    } else {
+                        mouse::Interaction::Pointer
+                    }),
+            );
+            if !last {
+                // Drag the line between two headings to resize the left one
+                let handle = widget::container(
+                    widget::container(rule::vertical(1)).height(Length::Fixed(height / 2.0)),
+                )
+                .width(Length::Fixed(COLUMN_GAP))
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center);
+                row = row.push(
+                    widget::mouse_area(handle)
+                        .on_press(Message::ColumnPress(ColumnDragKind::Resize(heading)))
+                        .on_release(Message::ColumnDragEnd)
+                        .interaction(mouse::Interaction::ResizingHorizontally),
+                );
+            }
         }
         row.into()
     }
 
-    fn item_row(&self, index: usize, item: &Item, condensed: bool) -> Element<'_, Message> {
+    fn item_row(
+        &self,
+        index: usize,
+        item: &Item,
+        condensed: bool,
+        layout: &[(Heading, f32)],
+    ) -> Element<'_, Message> {
         let cosmic_theme::Spacing { space_xxs, .. } = theme::spacing();
         let row_height = f32::from(ICON_SIZE + 2 * space_xxs);
-
-        let size_text = if item.is_dir {
-            item.children
-                .map(|items| fl!("items", items = items))
-                .unwrap_or_default()
-        } else {
-            format_size(item.size)
+        let single_line = |text: String| {
+            widget::text::body(text)
+                .wrapping(Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
         };
-        let packed_text = item.packed_size.map(format_size).unwrap_or_default();
+
         let modified_text = item.modified.as_deref().map(short_time).unwrap_or_default();
-
-        let mut name_column = widget::column::with_capacity(2).width(Length::Fill);
-        let mut name_row = widget::row::with_capacity(2)
-            .spacing(space_xxs)
-            .align_y(Alignment::Center);
-        name_row = name_row.push(widget::text::body(item.name.clone()));
-        if item.encrypted {
-            name_row = name_row.push(
-                icon::from_name("system-lock-screen-symbolic")
-                    .size(12)
-                    .icon(),
-            );
-        }
-        name_column = name_column.push(name_row);
-        if !self.search.is_empty() && self.is_archive() {
-            let location = parent(&item.path);
-            name_column = name_column.push(widget::text::caption(if location.is_empty() {
-                self.title.clone()
-            } else {
-                location.to_string()
-            }));
-        } else if condensed && !modified_text.is_empty() {
-            name_column = name_column.push(widget::text::caption(modified_text.clone()));
-        }
-
-        let mut row = widget::row::with_capacity(5)
+        let mut row = widget::row::with_capacity(layout.len())
             .height(Length::Fixed(row_height))
             .align_y(Alignment::Center)
-            .spacing(space_xxs);
-        row = row.push(
-            widget::icon::icon(item.icon.clone())
-                .content_fit(cosmic::iced::ContentFit::Contain)
-                .size(ICON_SIZE),
-        );
-        row = row.push(name_column);
-        row = row.push(widget::text::body(size_text).width(Length::Fixed(SIZE_WIDTH)));
-        if !condensed {
-            if self.is_archive() {
-                row = row.push(widget::text::body(packed_text).width(Length::Fixed(PACKED_WIDTH)));
-            }
-            row = row.push(widget::text::body(modified_text).width(Length::Fixed(MODIFIED_WIDTH)));
+            .spacing(COLUMN_GAP);
+        for (i, &(heading, width)) in layout.iter().enumerate() {
+            let cell: Element<'_, Message> = match heading {
+                Heading::Name => {
+                    let mut name_column = widget::column::with_capacity(2).width(Length::Fill);
+                    let mut name_row = widget::row::with_capacity(2)
+                        .spacing(space_xxs)
+                        .align_y(Alignment::Center);
+                    name_row = name_row.push(single_line(item.name.clone()));
+                    if item.encrypted {
+                        name_row = name_row.push(
+                            icon::from_name("system-lock-screen-symbolic")
+                                .size(12)
+                                .icon(),
+                        );
+                    }
+                    name_column = name_column.push(name_row);
+                    if !self.search.is_empty() && self.is_archive() {
+                        let location = parent(&item.path);
+                        name_column =
+                            name_column.push(widget::text::caption(if location.is_empty() {
+                                self.title.clone()
+                            } else {
+                                location.to_string()
+                            }));
+                    } else if condensed && !modified_text.is_empty() {
+                        name_column =
+                            name_column.push(widget::text::caption(modified_text.clone()));
+                    }
+                    widget::row::with_capacity(2)
+                        .spacing(space_xxs)
+                        .align_y(Alignment::Center)
+                        .push(
+                            widget::icon::icon(item.icon.clone())
+                                .content_fit(cosmic::iced::ContentFit::Contain)
+                                .size(ICON_SIZE),
+                        )
+                        .push(name_column)
+                        .into()
+                }
+                Heading::Size => single_line(if item.is_dir {
+                    item.children
+                        .map(|items| fl!("items", items = items))
+                        .unwrap_or_default()
+                } else {
+                    format_size(item.size)
+                })
+                .into(),
+                Heading::Packed => {
+                    single_line(item.packed_size.map(format_size).unwrap_or_default()).into()
+                }
+                Heading::Modified => single_line(modified_text.clone()).into(),
+            };
+            let last = i + 1 == layout.len();
+            row = row.push(
+                widget::container(cell)
+                    .width(if last {
+                        Length::Fill
+                    } else {
+                        Length::Fixed(width)
+                    })
+                    .clip(true),
+            );
         }
 
         let button = widget::button::custom(row)
@@ -1382,9 +1682,13 @@ impl Tab {
             .into()
     }
 
-    fn list_view(&self, size: Size) -> Element<'_, Message> {
+    fn list_view(
+        &self,
+        size: Size,
+        condensed: bool,
+        layout: &[(Heading, f32)],
+    ) -> Element<'_, Message> {
         let cosmic_theme::Spacing { space_s, .. } = theme::spacing();
-        let condensed = size.width < NAME_MIN_WIDTH + SIZE_WIDTH + PACKED_WIDTH + MODIFIED_WIDTH;
         let row_height = Self::row_height();
 
         // Only build the rows that can be seen, the rest are replaced by space
@@ -1405,7 +1709,7 @@ impl Tab {
                 .push(widget::space::vertical().height(Length::Fixed(first as f32 * row_height)));
         }
         for index in first..last {
-            column = column.push(self.item_row(index, &self.items[index], condensed));
+            column = column.push(self.item_row(index, &self.items[index], condensed, layout));
             column = column.push(widget::container(rule::horizontal(1)).padding([0, rule_padding]));
         }
         let remaining = self.items.len() - last;
@@ -1548,15 +1852,18 @@ impl Tab {
             self.empty_view()
         } else {
             widget::responsive(move |size| {
-                let condensed =
-                    size.width < NAME_MIN_WIDTH + SIZE_WIDTH + PACKED_WIDTH + MODIFIED_WIDTH;
+                let spacing = theme::spacing();
+                // The header's content width, inside its padding
+                let available = size.width - 2.0 * f32::from(spacing.space_s + spacing.space_xxs);
+                self.list_width.set(available);
+                let (condensed, layout) = self.column_layout(available);
                 widget::id_container(
                     widget::column::with_children([
-                        self.heading_view(condensed),
+                        self.heading_view(&layout),
                         widget::container(rule::horizontal(1))
-                            .padding([0, theme::spacing().space_s])
+                            .padding([0, spacing.space_s])
                             .into(),
-                        self.list_view(size),
+                        self.list_view(size, condensed, &layout),
                     ]),
                     self.view_id.clone(),
                 )

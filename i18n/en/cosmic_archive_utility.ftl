@@ -310,3 +310,6 @@ checksum-data = { $method } for data
 checksum-data-and-names = { $method } for data and names
 copy = Copy
 copied = Copied to the clipboard
+
+# Columns
+reset-columns = Reset Columns

@@ -324,6 +324,11 @@ pub fn menu_bar<'a>(
                             config.show_details,
                             Action::ToggleDetails,
                         ),
+                        menu_button_optional(
+                            fl!("reset-columns"),
+                            Action::ResetColumns,
+                            config.columns != tab::Column::defaults(),
+                        ),
                         menu::Item::Divider,
                         menu::Item::Button(fl!("menu-settings"), None, Action::Settings),
                         menu::Item::Divider,
