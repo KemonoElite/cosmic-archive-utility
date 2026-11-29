@@ -5,6 +5,7 @@
   just,
   libcosmicAppHook,
   _7zz,
+  coreutils,
 }:
 
 rustPlatform.buildRustPackage {
@@ -40,6 +41,9 @@ rustPlatform.buildRustPackage {
   # Bake the 7-Zip binary in, so the app works without 7zz in $PATH.
   # It can still be overridden at runtime with $ARCHIVE_UTILITY_7ZZ or in Settings.
   env.ARCHIVE_UTILITY_7ZZ = "${_7zz}/bin/7zz";
+  # 7-Zip holds its output back when it goes to a pipe; stdbuf makes the benchmark
+  # report each test as it finishes
+  env.ARCHIVE_UTILITY_STDBUF = "${coreutils}/bin/stdbuf";
 
   # The backend tests run real 7-Zip commands
   nativeCheckInputs = [ _7zz ];

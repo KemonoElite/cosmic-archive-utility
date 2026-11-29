@@ -362,6 +362,19 @@ pub fn menu_bar<'a>(
                         menu::Item::Button(fl!("menu-about"), None, Action::About),
                     ],
                 ),
+                // 7-Zip's Tools menu
+                (
+                    fl!("tools"),
+                    vec![
+                        menu::Item::Button(fl!("benchmark-menu"), None, Action::Benchmark),
+                        menu::Item::Divider,
+                        menu::Item::Button(
+                            fl!("delete-temp-files-menu"),
+                            None,
+                            Action::DeleteTempFiles,
+                        ),
+                    ],
+                ),
                 // Its own menu, as in COSMIC Files
                 (
                     fl!("sort"),

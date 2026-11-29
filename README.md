@@ -55,6 +55,11 @@ context drawers, dialogs, toasts and a progress footer.
   `name.001`, `name.002`, … of a size such as 10M, 700M or 4092M (7-Zip's units, powers
   of 1024), and right-click a `.001` to join the pieces again. Both show progress and can be
   cancelled without leaving partial files behind.
+- **Tools** menu like 7-Zip's: **Benchmark…** runs `7zz b` with the dictionary size,
+  thread count and passes you pick, and shows compressing and decompressing speed, CPU
+  usage and rating (current and resulting), the total rating, memory use and the CPU, live
+  as each test finishes. **Delete Temporary Files…** removes what opened inner archives
+  left in the cache that no open tab uses.
 - **Zoom and views** like COSMIC Files: **View → Zoom In / Default Size / Zoom Out**
   (Ctrl+=, Ctrl+0, Ctrl+-, or Ctrl+scroll) from 50% to 500%, and **Grid View / List View**
   (Ctrl+2, Ctrl+1). The list and the grid keep their own zoom, and both are saved.
@@ -237,6 +242,7 @@ The layout follows COSMIC Files, so its conventions carry over.
 | `src/mime_icon.rs` | Icons from shared-mime-info | `src/mime_icon.rs` |
 | `src/trash.rs` | Move to Trash, undo, delete permanently (`trash` crate, freedesktop Trash) | `src/trash/` (gvfs) |
 | `src/checksum.rs` | Hash methods of 7-Zip's CRC menu and parsing of `7zz h` output | none (7-Zip FM's CRC menu) |
+| `src/benchmark.rs` | Runs `7zz b` and parses its results as they come | none (7-Zip FM's Tools → Benchmark) |
 | `src/split.rs` | Split File and Combine Files (plain byte pieces, not archives) | none (7-Zip FM's Split File / Combine Files) |
 | `src/toolkit.rs` | Icon theme and fonts from `com.system76.CosmicTk`, for COSMIC releases that keep them there | none (built into the libcosmic COSMIC Files uses) |
 | `src/watcher.rs` | Debounced `notify` watcher for the folders tabs show | `src/app.rs` (watcher subscription) |

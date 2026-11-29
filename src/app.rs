@@ -21,6 +21,7 @@ use cosmic::{Application, ApplicationExt, Element, cosmic_theme, executor, theme
 use crate::archive::{
     ArchiveFormat, CompressionLevel, OPEN_GLOBS, file_name, join, parent, volume_set,
 };
+use crate::benchmark;
 use crate::checksum::{self, HashMethod};
 use crate::config::{AppTheme, Config, ExtractLayout, Favorite, OverwriteMode, State, View};
 use crate::dnd::DroppedFiles;
@@ -52,7 +53,9 @@ pub enum Action {
     AddFiles,
     AddFolder,
     AddToSidebar,
+    Benchmark,
     Checksum(HashMethod),
+    DeleteTempFiles,
     ClearRecents,
     Delete,
     DeletePermanently,
@@ -121,6 +124,35 @@ impl MenuAction for NavMenuAction {
     }
 }
 
+/// The benchmark in the side panel: its settings and what 7-Zip reported.
+#[derive(Debug)]
+struct BenchmarkState {
+    options: benchmark::Options,
+    report: Option<benchmark::Report>,
+    /// Aborts the running benchmark, which kills 7-Zip.
+    handle: Option<cosmic::iced::task::Handle>,
+    started: Option<std::time::Instant>,
+    elapsed: std::time::Duration,
+    error: Option<String>,
+}
+
+impl Default for BenchmarkState {
+    fn default() -> Self {
+        Self {
+            options: benchmark::Options {
+                dictionary: benchmark::DEFAULT_DICTIONARY,
+                threads: benchmark::hardware_threads(),
+                passes: benchmark::DEFAULT_PASSES,
+            },
+            report: None,
+            handle: None,
+            started: None,
+            elapsed: std::time::Duration::ZERO,
+            error: None,
+        }
+    }
+}
+
 /// Checksums shown in the side panel.
 #[derive(Clone, Debug)]
 pub struct ChecksumResult {
@@ -136,6 +168,7 @@ struct FavoriteIndex(usize);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContextPage {
+    Benchmark,
     Checksums,
     About,
     Details,
@@ -233,6 +266,11 @@ pub enum DialogPage {
         dest: String,
         size: String,
     },
+    /// Confirms deleting the app's temporary files that no open tab uses.
+    DeleteTemp {
+        paths: Vec<PathBuf>,
+        size: u64,
+    },
     /// Where to join `name.001` and the pieces after it, like 7-Zip's Combine Files.
     Combine {
         first: PathBuf,
@@ -264,6 +302,11 @@ pub enum Message {
     NavMenu(NavMenuAction),
     ChecksumCompare(String),
     CopyText(String),
+    BenchmarkOptions(benchmark::Options),
+    BenchmarkStart,
+    BenchmarkStop,
+    BenchmarkEvent(benchmark::Event),
+    BenchmarkTick,
     Listed(
         Entity,
         PathBuf,
@@ -338,6 +381,9 @@ pub struct App {
     watcher: Option<Watcher>,
     app_themes: Vec<String>,
     layout_labels: Vec<String>,
+    benchmark: BenchmarkState,
+    /// Dropdown labels of the benchmark: dictionary sizes, threads and passes.
+    benchmark_labels: (Vec<String>, Vec<String>, Vec<String>),
     overwrite_labels: Vec<String>,
     level_labels: Vec<String>,
 }
@@ -1160,6 +1206,27 @@ impl App {
                 }
             }
             Action::ClearRecents => self.set_recents(Vec::new()),
+            Action::Benchmark => {
+                self.context_page = ContextPage::Benchmark;
+                self.core.window.show_context = true;
+                // Like 7-Zip, it starts right away the first time
+                if self.benchmark.report.is_none() && self.benchmark.handle.is_none() {
+                    return self.update(Message::BenchmarkStart);
+                }
+            }
+            Action::DeleteTempFiles => {
+                let in_use: Vec<PathBuf> = self
+                    .tab_model
+                    .iter()
+                    .filter_map(|e| self.tab_model.data::<Tab>(e))
+                    .filter_map(|t| t.temp_dir.as_ref().map(|d| d.path().to_path_buf()))
+                    .collect();
+                let (paths, size) = crate::folder::temporary_files(&in_use);
+                if paths.is_empty() {
+                    return self.toast(widget::Toast::new(fl!("no-temp-files")));
+                }
+                return self.push_dialog(DialogPage::DeleteTemp { paths, size });
+            }
             Action::SplitFile => {
                 if let Some((_, tab)) = self.tab(Some(entity))
                     && !tab.is_archive()
@@ -1892,6 +1959,187 @@ impl App {
             }
         }
         settings::view_column(sections).into()
+    }
+
+    /// 7-Zip's Benchmark window, in the side panel.
+    fn benchmark_view(&self) -> Element<'_, Message> {
+        let cosmic_theme::Spacing {
+            space_xxs, space_m, ..
+        } = theme::spacing();
+        let state = &self.benchmark;
+        let options = state.options;
+        let running = state.handle.is_some();
+        let gips = |mips: f64| format!("{:.3} GIPS", mips / 1000.0);
+        let speed = |kib: f64| format!("{:.1} MB/s", kib / 1024.0);
+        let usage = |percent: f64| format!("{percent:.0}%");
+        let dash = || "…".to_string();
+
+        // The settings, which take effect on the next start
+        let selected = |list: &[u32], value: u32| list.iter().position(|&v| v == value);
+        let set = move |f: &dyn Fn(&mut benchmark::Options)| {
+            let mut options = options;
+            f(&mut options);
+            Message::BenchmarkOptions(options)
+        };
+        let dictionary = Element::from(widget::dropdown(
+            &self.benchmark_labels.0,
+            selected(&benchmark::DICTIONARY_SIZES, options.dictionary),
+            |i| i,
+        ))
+        .map(move |i| set(&|o| o.dictionary = benchmark::DICTIONARY_SIZES[i]));
+        let threads = Element::from(widget::dropdown(
+            &self.benchmark_labels.1,
+            Some(options.threads.saturating_sub(1) as usize),
+            |i| i,
+        ))
+        .map(move |i| set(&|o| o.threads = i as u32 + 1));
+        let passes = Element::from(widget::dropdown(
+            &self.benchmark_labels.2,
+            selected(&benchmark::PASSES, options.passes),
+            |i| i,
+        ))
+        .map(move |i| set(&|o| o.passes = benchmark::PASSES[i]));
+        let memory = state
+            .report
+            .as_ref()
+            .and_then(|r| r.ram_usage_mb.map(|used| (used, r.ram_size_mb)))
+            .map_or_else(dash, |(used, size)| match size {
+                Some(size) => format!("{used} MB / {size} MB"),
+                None => format!("{used} MB"),
+            });
+        let mut settings_section = settings::section()
+            .add(settings::item(fl!("benchmark-dictionary"), dictionary))
+            .add(settings::item(
+                fl!("benchmark-threads"),
+                widget::row::with_children([
+                    threads,
+                    widget::text::body(format!("/ {}", benchmark::hardware_threads())).into(),
+                ])
+                .align_y(Alignment::Center)
+                .spacing(space_xxs),
+            ))
+            .add(settings::item(fl!("benchmark-passes"), passes))
+            .add(settings::item(
+                fl!("benchmark-memory"),
+                widget::text::body(memory),
+            ));
+        if running || state.report.is_some() {
+            settings_section = settings_section.add(settings::item(
+                fl!("benchmark-elapsed"),
+                widget::text::body(format!("{:.1} s", state.elapsed.as_secs_f64())),
+            ));
+        }
+        let done = state
+            .report
+            .as_ref()
+            .map_or(0, |r| r.passes_done(options.dictionary));
+        settings_section = settings_section.add(settings::item(
+            fl!("benchmark-passes-done"),
+            widget::text::body(format!("{done} / {}", options.passes)),
+        ));
+
+        let button = if running {
+            widget::button::destructive(fl!("benchmark-stop")).on_press(Message::BenchmarkStop)
+        } else {
+            widget::button::suggested(if state.report.is_some() {
+                fl!("benchmark-restart")
+            } else {
+                fl!("benchmark-start")
+            })
+            .on_press_maybe(self.seven_zip.is_some().then_some(Message::BenchmarkStart))
+        };
+
+        let mut column = widget::column::with_capacity(8)
+            .spacing(space_m)
+            .push(widget::text::body(fl!("benchmark-description")))
+            .push(settings_section)
+            .push(widget::row::with_children([
+                widget::space::horizontal().into(),
+                button.into(),
+            ]));
+
+        if let Some(error) = &state.error {
+            column = column.push(widget::text::body(error.clone()).class(theme::Text::Accent));
+        }
+
+        // Current pass and the average so far, for each direction
+        let report = state.report.clone().unwrap_or_default();
+        let current = report.current();
+        let resulting = report.resulting();
+        let table =
+            |title: String, pick: fn((benchmark::Stat, benchmark::Stat)) -> benchmark::Stat| {
+                let current = current.map(pick);
+                let resulting = resulting.map(pick);
+                let row = |label: String, value: &dyn Fn(benchmark::Stat) -> String| {
+                    widget::row::with_children([
+                        widget::text::body(label).width(Length::Fill).into(),
+                        widget::text::body(current.map_or_else(dash, value))
+                            .width(Length::Fixed(110.0))
+                            .into(),
+                        widget::text::body(resulting.map_or_else(dash, value))
+                            .width(Length::Fixed(110.0))
+                            .into(),
+                    ])
+                    .spacing(space_xxs)
+                };
+                settings::section()
+                    .title(title)
+                    .add(
+                        widget::row::with_children([
+                            widget::space::horizontal().width(Length::Fill).into(),
+                            widget::text::caption_heading(fl!("benchmark-current"))
+                                .width(Length::Fixed(110.0))
+                                .into(),
+                            widget::text::caption_heading(fl!("benchmark-resulting"))
+                                .width(Length::Fixed(110.0))
+                                .into(),
+                        ])
+                        .spacing(space_xxs),
+                    )
+                    .add(row(fl!("benchmark-speed"), &|s| speed(s.speed)))
+                    .add(row(fl!("benchmark-usage"), &|s| usage(s.usage)))
+                    .add(row(fl!("benchmark-rating-usage"), &|s| {
+                        gips(s.rating_per_usage)
+                    }))
+                    .add(row(fl!("benchmark-rating"), &|s| gips(s.rating)))
+            };
+        column = column
+            .push(table(fl!("benchmark-compressing"), |p| p.0))
+            .push(table(fl!("benchmark-decompressing"), |p| p.1));
+
+        let total = report.total_rating();
+        column = column.push(
+            settings::section()
+                .title(fl!("benchmark-total"))
+                .add(settings::item(
+                    fl!("benchmark-usage"),
+                    widget::text::body(total.map_or_else(dash, |t| usage(t.usage))),
+                ))
+                .add(settings::item(
+                    fl!("benchmark-rating-usage"),
+                    widget::text::body(total.map_or_else(dash, |t| gips(t.rating_per_usage))),
+                ))
+                .add(settings::item(
+                    fl!("benchmark-rating"),
+                    widget::text::body(total.map_or_else(dash, |t| gips(t.rating))),
+                )),
+        );
+
+        // The computer, as 7-Zip describes it
+        if !report.cpu.is_empty() || !report.frequencies.is_empty() {
+            let mut info = widget::column::with_capacity(4).spacing(space_xxs);
+            if !report.cpu.is_empty() {
+                info = info.push(widget::text::body(report.cpu.clone()));
+            }
+            for line in &report.frequencies {
+                info = info.push(widget::text::caption(line.clone()));
+            }
+            if !report.version.is_empty() {
+                info = info.push(widget::text::caption(report.version.clone()));
+            }
+            column = column.push(info);
+        }
+        column.into()
     }
 
     /// Calculates checksums of the selection, like 7-Zip's CRC menu.
@@ -2648,6 +2896,17 @@ impl Application for App {
             watcher: None,
             app_themes: vec![fl!("match-desktop"), fl!("dark"), fl!("light")],
             layout_labels: ExtractLayout::ALL.iter().map(|l| l.label()).collect(),
+            benchmark: BenchmarkState::default(),
+            benchmark_labels: (
+                benchmark::DICTIONARY_SIZES
+                    .iter()
+                    .map(|mb| format!("{mb} MB"))
+                    .collect(),
+                (1..=benchmark::hardware_threads())
+                    .map(|n| n.to_string())
+                    .collect(),
+                benchmark::PASSES.iter().map(u32::to_string).collect(),
+            ),
             overwrite_labels: OverwriteMode::ALL.iter().map(|o| o.label()).collect(),
             level_labels: CompressionLevel::ALL.iter().map(|l| l.label()).collect(),
         };
@@ -3030,6 +3289,25 @@ impl Application for App {
                             });
                         }
                     }
+                    DialogPage::DeleteTemp { paths, .. } => {
+                        let count = paths.len() as u64;
+                        let mut failed = 0u64;
+                        for path in &paths {
+                            let removed = if path.is_dir() {
+                                std::fs::remove_dir_all(path)
+                            } else {
+                                std::fs::remove_file(path)
+                            };
+                            if removed.is_err() {
+                                failed += 1;
+                            }
+                        }
+                        return self.toast(widget::Toast::new(if failed == 0 {
+                            fl!("temp-files-deleted", items = count)
+                        } else {
+                            fl!("temp-files-failed", items = failed)
+                        }));
+                    }
                     DialogPage::Combine { first, dest, .. } => {
                         return self.operation(Operation::Combine {
                             first,
@@ -3103,6 +3381,51 @@ impl Application for App {
                 }
             }
             Message::ChecksumCompare(text) => self.checksum_compare = text,
+            Message::BenchmarkOptions(options) => self.benchmark.options = options,
+            Message::BenchmarkStart => {
+                let Some(bin) = self.seven_zip.clone() else {
+                    return Task::none();
+                };
+                if let Some(handle) = self.benchmark.handle.take() {
+                    handle.abort();
+                }
+                let (task, handle) =
+                    Task::run(benchmark::run(bin, self.benchmark.options), |event| {
+                        cosmic::Action::App(Message::BenchmarkEvent(event))
+                    })
+                    .abortable();
+                self.benchmark.handle = Some(handle);
+                self.benchmark.report = Some(benchmark::Report::default());
+                self.benchmark.started = Some(std::time::Instant::now());
+                self.benchmark.elapsed = std::time::Duration::ZERO;
+                self.benchmark.error = None;
+                return task;
+            }
+            Message::BenchmarkStop => {
+                if let Some(handle) = self.benchmark.handle.take() {
+                    handle.abort();
+                }
+                self.benchmark.started = None;
+            }
+            Message::BenchmarkEvent(event) => match event {
+                benchmark::Event::Update(report) => {
+                    if self.benchmark.handle.is_some() {
+                        self.benchmark.report = Some(*report);
+                    }
+                }
+                benchmark::Event::Finished(result) => {
+                    self.benchmark.handle = None;
+                    if let Some(started) = self.benchmark.started.take() {
+                        self.benchmark.elapsed = started.elapsed();
+                    }
+                    self.benchmark.error = result.err();
+                }
+            },
+            Message::BenchmarkTick => {
+                if let Some(started) = self.benchmark.started {
+                    self.benchmark.elapsed = started.elapsed();
+                }
+            }
             Message::CopyText(text) => {
                 return Task::batch([
                     cosmic::iced::clipboard::write(text),
@@ -3367,6 +3690,11 @@ impl Application for App {
                 |url| Message::LaunchUrl(url.to_string()),
                 Message::ToggleContextPage(ContextPage::About),
             ),
+            ContextPage::Benchmark => context_drawer::context_drawer(
+                self.benchmark_view(),
+                Message::ToggleContextPage(ContextPage::Benchmark),
+            )
+            .title(fl!("benchmark")),
             ContextPage::Checksums => context_drawer::context_drawer(
                 self.checksums_view(),
                 Message::ToggleContextPage(ContextPage::Checksums),
@@ -3637,6 +3965,21 @@ impl Application for App {
                         .spacing(space_xxs),
                     )
             }
+            DialogPage::DeleteTemp { paths, size } => widget::dialog()
+                .title(fl!("delete-temp-files"))
+                .icon(icon::from_name("user-trash-full").size(64))
+                .body(fl!(
+                    "delete-temp-files-body",
+                    items = paths.len(),
+                    size = format_size(*size)
+                ))
+                .primary_action(
+                    widget::button::destructive(fl!("delete-button"))
+                        .on_press(Message::DialogComplete),
+                )
+                .secondary_action(
+                    widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                ),
             DialogPage::Combine {
                 first,
                 parts,
@@ -4023,6 +4366,14 @@ impl Application for App {
                 Message::Config(update.config)
             }),
         ];
+
+        // The benchmark's elapsed time
+        if self.benchmark.handle.is_some() {
+            subscriptions.push(
+                cosmic::iced::time::every(std::time::Duration::from_millis(500))
+                    .map(|_| Message::BenchmarkTick),
+            );
+        }
 
         // Ctrl + wheel zooms, as in COSMIC Files
         subscriptions.push(event::listen_with(

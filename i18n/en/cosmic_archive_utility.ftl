@@ -349,3 +349,42 @@ completed-combine = Combined { $name }
 split-exists = { $name } already exists. Choose another folder, or move it away first.
 split-changed = { $name } changed while it was being split.
 combine-not-first = Choose the first piece, the file ending in .001.
+
+# Tools, as in 7-Zip
+tools = Tools
+benchmark-menu = Benchmark…
+benchmark = Benchmark
+benchmark-description = Measures how fast this computer compresses and decompresses with 7-Zip's LZMA, as 7-Zip's Benchmark does.
+benchmark-dictionary = Dictionary size
+benchmark-threads = Number of CPU threads
+benchmark-passes = Passes
+benchmark-passes-done = Passes done
+benchmark-memory = Memory usage
+benchmark-elapsed = Elapsed time
+benchmark-start = Start
+benchmark-restart = Restart
+benchmark-stop = Stop
+benchmark-compressing = Compressing
+benchmark-decompressing = Decompressing
+benchmark-current = Current
+benchmark-resulting = Resulting
+benchmark-speed = Speed
+benchmark-usage = CPU usage
+benchmark-rating-usage = Rating / usage
+benchmark-rating = Rating
+benchmark-total = Total rating
+delete-temp-files-menu = Delete Temporary Files…
+delete-temp-files = Delete temporary files?
+delete-temp-files-body = { $items ->
+    [one] 1 temporary item
+   *[other] { $items } temporary items
+} from opened archives ({ $size }) are not used by any open tab.
+no-temp-files = There are no temporary files to delete.
+temp-files-deleted = { $items ->
+    [one] Deleted 1 temporary item
+   *[other] Deleted { $items } temporary items
+}
+temp-files-failed = { $items ->
+    [one] 1 temporary item could not be deleted
+   *[other] { $items } temporary items could not be deleted
+}

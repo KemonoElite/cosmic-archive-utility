@@ -69,6 +69,38 @@ pub fn cache_dir() -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// The app's temporary files that `in_use` (the folders of open tabs) does not hold,
+/// with their total size, for Tools → Delete Temporary Files.
+pub fn temporary_files(in_use: &[PathBuf]) -> (Vec<PathBuf>, u64) {
+    let Ok(dir) = cache_dir() else {
+        return (Vec::new(), 0);
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return (Vec::new(), 0);
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !in_use.iter().any(|used| used == p))
+        .collect();
+    paths.sort();
+    let size = paths.iter().map(|p| disk_usage(p)).sum();
+    (paths, size)
+}
+
+/// Size of a file, or of everything in a folder, without following links.
+fn disk_usage(path: &Path) -> u64 {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !metadata.is_dir() {
+        return metadata.len();
+    }
+    fs::read_dir(path).map_or(0, |entries| {
+        entries.flatten().map(|e| disk_usage(&e.path())).sum()
+    })
+}
+
 /// Removes what earlier runs left in the cache folder, if they did not exit cleanly.
 pub fn clean_cache() {
     const STALE: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
