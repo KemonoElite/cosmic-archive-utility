@@ -77,6 +77,8 @@ pub enum Action {
     SearchActivate,
     SelectAll,
     SetSort(Heading, bool),
+    SplitFile,
+    CombineFiles,
     Settings,
     TabClose,
     TabNew,
@@ -148,6 +150,8 @@ pub enum Chooser {
     ExtractTo(Entity),
     CompressSources,
     CompressLocation,
+    /// The folder of the open Split or Combine dialog.
+    DialogFolder,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,6 +225,20 @@ pub enum DialogPage {
         password: String,
         hidden: bool,
         wrong: bool,
+    },
+    /// Where to put the pieces of a file and how large, like 7-Zip's Split File.
+    Split {
+        source: PathBuf,
+        total: u64,
+        dest: String,
+        size: String,
+    },
+    /// Where to join `name.001` and the pieces after it, like 7-Zip's Combine Files.
+    Combine {
+        first: PathBuf,
+        parts: usize,
+        total: u64,
+        dest: String,
     },
     Error {
         title: String,
@@ -1142,6 +1160,44 @@ impl App {
                 }
             }
             Action::ClearRecents => self.set_recents(Vec::new()),
+            Action::SplitFile => {
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && !tab.is_archive()
+                    && let Some(source) = single_selected_file(tab)
+                {
+                    let total = std::fs::metadata(&source).map_or(0, |m| m.len());
+                    let dest = display_path(&tab.dir);
+                    return self.push_dialog(DialogPage::Split {
+                        source,
+                        total,
+                        dest,
+                        size: crate::split::PRESETS[0].to_string(),
+                    });
+                }
+            }
+            Action::CombineFiles => {
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && !tab.is_archive()
+                    && let Some(first) = single_selected_file(tab)
+                {
+                    let parts = crate::split::parts(&first);
+                    if parts.is_empty() {
+                        return self.error_dialog(fl!("combine-not-first"));
+                    }
+                    let total = parts
+                        .iter()
+                        .filter_map(|p| std::fs::metadata(p).ok())
+                        .map(|m| m.len())
+                        .sum();
+                    let dest = display_path(&tab.dir);
+                    return self.push_dialog(DialogPage::Combine {
+                        first,
+                        parts: parts.len(),
+                        total,
+                        dest,
+                    });
+                }
+            }
             Action::ResetColumns => {
                 config_set!(self, columns, Column::defaults());
                 self.apply_tab_options();
@@ -1587,6 +1643,16 @@ impl App {
                             });
                         tasks.push(self.toast(toast));
                     }
+                    Operation::Split { dest_dir, .. } | Operation::Combine { dest_dir, .. } => {
+                        let (refresh, _) = self.refresh_folder(dest_dir, outcome.path.clone());
+                        tasks.push(refresh);
+                        let folder = dest_dir.clone();
+                        let toast = widget::Toast::new(operation.completed_text())
+                            .action(fl!("show-in-folder"), move |_| {
+                                Message::OpenPath(folder.clone())
+                            });
+                        tasks.push(self.toast(toast));
+                    }
                     Operation::Checksum { method, names, .. } => {
                         if let Some(report) = outcome.checksums {
                             let title = match &names[..] {
@@ -1787,6 +1853,11 @@ impl App {
                     section = section.add(settings::item(
                         fl!("size"),
                         widget::text::body(format_size(item.size)),
+                    ));
+                } else if let Some(children) = item.children {
+                    section = section.add(settings::item(
+                        fl!("contents"),
+                        widget::text::body(fl!("items", items = children)),
                     ));
                 }
                 if let Some(modified) = &item.modified {
@@ -2471,6 +2542,27 @@ impl App {
     }
 }
 
+/// The one file selected in a folder tab, if exactly one regular file is.
+fn single_selected_file(tab: &Tab) -> Option<PathBuf> {
+    let mut selected = tab.selected();
+    let item = selected.next()?;
+    if selected.next().is_some() || item.is_dir {
+        return None;
+    }
+    item.fs_path.clone().filter(|p| p.is_file())
+}
+
+/// A typed folder: `~` stands for the home folder.
+fn expand_home(text: &str) -> PathBuf {
+    match text.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => dirs::home_dir().map_or_else(
+            || PathBuf::from(text),
+            |home| home.join(rest.trim_start_matches('/')),
+        ),
+        _ => PathBuf::from(text),
+    }
+}
+
 fn operation_has_password(operation: &Operation) -> bool {
     match operation {
         Operation::Extract { password, .. }
@@ -2481,6 +2573,7 @@ fn operation_has_password(operation: &Operation) -> bool {
         | Operation::Test { password, .. }
         | Operation::Checksum { password, .. }
         | Operation::Create { password, .. } => password.is_some(),
+        Operation::Split { .. } | Operation::Combine { .. } => false,
     }
 }
 
@@ -2726,12 +2819,16 @@ impl Application for App {
                     (_, true) => fl!("choose-folders-to-compress"),
                     (_, false) => fl!("choose-files-to-compress"),
                 };
-                let multiple =
-                    !matches!(chooser, Chooser::CompressLocation | Chooser::ExtractTo(_));
+                let multiple = !matches!(
+                    chooser,
+                    Chooser::CompressLocation | Chooser::ExtractTo(_) | Chooser::DialogFolder
+                );
                 // Start where the new archive will be saved, or the extraction would go
                 let start = match self.dialog_pages.front() {
                     Some(DialogPage::NewArchive(page)) => Some(page.dest.clone()),
-                    Some(DialogPage::Extract { dest, .. }) => Some(PathBuf::from(dest)),
+                    Some(DialogPage::Extract { dest, .. })
+                    | Some(DialogPage::Split { dest, .. })
+                    | Some(DialogPage::Combine { dest, .. }) => Some(PathBuf::from(dest)),
                     _ => self.tab(None).map(|(_, t)| t.containing_dir()),
                 };
                 return file_chooser(chooser, folders, multiple, title, start);
@@ -2768,6 +2865,15 @@ impl Application for App {
                         } else {
                             return self.extract(entity, chosen);
                         }
+                    }
+                }
+                Chooser::DialogFolder => {
+                    if let Some(chosen) = paths.into_iter().next()
+                        && let Some(
+                            DialogPage::Split { dest, .. } | DialogPage::Combine { dest, .. },
+                        ) = self.dialog_pages.front_mut()
+                    {
+                        *dest = display_path(&chosen);
                     }
                 }
                 Chooser::CompressSources => {
@@ -2912,6 +3018,23 @@ impl Application for App {
                         if let Some(dest) = self.resolve_destination(entity, &dest) {
                             return self.extract_with(entity, dest, layout, overwrite);
                         }
+                    }
+                    DialogPage::Split {
+                        source, dest, size, ..
+                    } => {
+                        if let Some(volume_size) = crate::split::parse_size(&size) {
+                            return self.operation(Operation::Split {
+                                source,
+                                dest_dir: expand_home(dest.trim()),
+                                volume_size,
+                            });
+                        }
+                    }
+                    DialogPage::Combine { first, dest, .. } => {
+                        return self.operation(Operation::Combine {
+                            first,
+                            dest_dir: expand_home(dest.trim()),
+                        });
                     }
                     DialogPage::Error { .. } => {}
                 }
@@ -3408,6 +3531,166 @@ impl Application for App {
                         widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
                     )
             }
+            DialogPage::Split {
+                source,
+                total,
+                dest,
+                size,
+            } => {
+                let update = move |f: &dyn Fn(&mut DialogPage)| {
+                    let mut page = page.clone();
+                    f(&mut page);
+                    Message::DialogUpdate(page)
+                };
+                let name = source
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                // What the size makes, or why it cannot be used
+                let parsed = crate::split::parse_size(size);
+                let (note, valid) = match parsed {
+                    None => (fl!("split-size-invalid"), false),
+                    Some(volume) if volume >= *total => {
+                        (fl!("split-too-small", name = name.clone()), false)
+                    }
+                    Some(volume) => (
+                        fl!(
+                            "split-volumes",
+                            count = total.div_ceil(volume),
+                            size = crate::split::format_volume(volume)
+                        ),
+                        true,
+                    ),
+                };
+                let complete =
+                    (valid && !dest.trim().is_empty()).then_some(Message::DialogComplete);
+                let preset = crate::split::PRESETS
+                    .iter()
+                    .position(|p| crate::split::parse_size(p) == parsed);
+
+                widget::dialog()
+                    .title(fl!("split-title", name = name))
+                    .icon(icon::from_name(Self::APP_ID).size(64))
+                    .primary_action(
+                        widget::button::suggested(fl!("split")).on_press_maybe(complete.clone()),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+                    .control(
+                        widget::column::with_children([
+                            widget::text::heading(fl!("split-to")).into(),
+                            widget::row::with_children([
+                                widget::text_input("", dest.as_str())
+                                    .on_input(move |input| {
+                                        update(&|p: &mut DialogPage| {
+                                            if let DialogPage::Split { dest, .. } = p {
+                                                dest.clone_from(&input);
+                                            }
+                                        })
+                                    })
+                                    .into(),
+                                widget::button::standard(fl!("browse"))
+                                    .on_press(Message::ChooseFiles(Chooser::DialogFolder, true))
+                                    .into(),
+                            ])
+                            .align_y(Alignment::Center)
+                            .spacing(space_xxs)
+                            .into(),
+                        ])
+                        .spacing(space_xxs),
+                    )
+                    .control(
+                        widget::column::with_children([
+                            widget::text::heading(fl!("split-volume-size")).into(),
+                            widget::row::with_children([
+                                widget::text_input("10M", size.as_str())
+                                    .id(self.dialog_text_input.clone())
+                                    .on_input(move |input| {
+                                        update(&|p: &mut DialogPage| {
+                                            if let DialogPage::Split { size, .. } = p {
+                                                size.clone_from(&input);
+                                            }
+                                        })
+                                    })
+                                    .on_submit_maybe(complete.map(|m| move |_| m.clone()))
+                                    .width(Length::Fill)
+                                    .into(),
+                                Element::from(widget::dropdown(
+                                    &crate::split::PRESETS,
+                                    preset,
+                                    |i| i,
+                                ))
+                                .map(move |index| {
+                                    update(&|p: &mut DialogPage| {
+                                        if let DialogPage::Split { size, .. } = p {
+                                            *size = crate::split::PRESETS[index].to_string();
+                                        }
+                                    })
+                                }),
+                            ])
+                            .align_y(Alignment::Center)
+                            .spacing(space_xxs)
+                            .into(),
+                            widget::text::caption(note).into(),
+                        ])
+                        .spacing(space_xxs),
+                    )
+            }
+            DialogPage::Combine {
+                first,
+                parts,
+                total,
+                dest,
+            } => {
+                let update = move |f: &dyn Fn(&mut DialogPage)| {
+                    let mut page = page.clone();
+                    f(&mut page);
+                    Message::DialogUpdate(page)
+                };
+                let name = crate::split::combined_name(first).unwrap_or_default();
+                let count = *parts as u64;
+                let complete = (!dest.trim().is_empty()).then_some(Message::DialogComplete);
+                widget::dialog()
+                    .title(fl!("combine-title", name = name))
+                    .icon(icon::from_name(Self::APP_ID).size(64))
+                    .body(fl!(
+                        "combine-parts",
+                        count = count,
+                        size = format_size(*total)
+                    ))
+                    .primary_action(
+                        widget::button::suggested(fl!("combine")).on_press_maybe(complete.clone()),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+                    .control(
+                        widget::column::with_children([
+                            widget::text::heading(fl!("combine-to")).into(),
+                            widget::row::with_children([
+                                widget::text_input("", dest.as_str())
+                                    .id(self.dialog_text_input.clone())
+                                    .on_input(move |input| {
+                                        update(&|p: &mut DialogPage| {
+                                            if let DialogPage::Combine { dest, .. } = p {
+                                                dest.clone_from(&input);
+                                            }
+                                        })
+                                    })
+                                    .on_submit_maybe(complete.map(|m| move |_| m.clone()))
+                                    .into(),
+                                widget::button::standard(fl!("browse"))
+                                    .on_press(Message::ChooseFiles(Chooser::DialogFolder, true))
+                                    .into(),
+                            ])
+                            .align_y(Alignment::Center)
+                            .spacing(space_xxs)
+                            .into(),
+                        ])
+                        .spacing(space_xxs),
+                    )
+            }
             DialogPage::Extract {
                 entity,
                 title,
@@ -3592,28 +3875,6 @@ impl Application for App {
             return elements;
         }
 
-        if self.search_active {
-            elements.push(
-                widget::text_input::search_input(fl!("search"), tab.search.as_str())
-                    .width(Length::Fixed(240.0))
-                    .id(self.search_id.clone())
-                    .on_clear(Message::SearchClear)
-                    .on_input(Message::SearchInput)
-                    .into(),
-            );
-        } else {
-            elements.push(
-                widget::tooltip(
-                    widget::button::icon(icon::from_name("system-search-symbolic"))
-                        .on_press(Message::Action(None, Action::SearchActivate))
-                        .padding(8),
-                    widget::text::body(fl!("search")),
-                    widget::tooltip::Position::Bottom,
-                )
-                .into(),
-            );
-        }
-
         if tab.is_archive() {
             if tab.is_writable() {
                 elements.push(
@@ -3652,6 +3913,29 @@ impl Application for App {
                     .leading_icon(icon::from_name("folder-download-symbolic").size(16))
                     .on_press_maybe(archives.then_some(Message::Action(None, Action::ExtractTo)))
                     .into(),
+            );
+        }
+
+        // Last, next to the window buttons, as in COSMIC Files
+        if self.search_active {
+            elements.push(
+                widget::text_input::search_input(fl!("search"), tab.search.as_str())
+                    .width(Length::Fixed(240.0))
+                    .id(self.search_id.clone())
+                    .on_clear(Message::SearchClear)
+                    .on_input(Message::SearchInput)
+                    .into(),
+            );
+        } else {
+            elements.push(
+                widget::tooltip(
+                    widget::button::icon(icon::from_name("system-search-symbolic"))
+                        .on_press(Message::Action(None, Action::SearchActivate))
+                        .padding(8),
+                    widget::text::body(fl!("search")),
+                    widget::tooltip::Position::Bottom,
+                )
+                .into(),
             );
         }
 

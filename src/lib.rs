@@ -21,6 +21,7 @@ mod menu;
 mod mime_icon;
 pub mod operation;
 pub mod sevenzip;
+pub mod split;
 mod tab;
 mod toolkit;
 mod trash;

@@ -68,7 +68,7 @@ show-details = Show Details
 folders-first = Folders First
 menu-settings = Settings…
 menu-about = About Archive Utility…
-sort-by = Sort By
+sort = Sort
 sort-a-z = A-Z
 sort-z-a = Z-A
 sort-newest-first = Newest First
@@ -320,3 +320,32 @@ default-size = Default Size
 zoom-out = Zoom Out
 grid-view = Grid View
 list-view = List View
+
+# Split and combine, as in 7-Zip
+split-file = Split File…
+combine-files = Combine Files…
+split-title = Split { $name }
+combine-title = Combine { $name }
+split-to = Split to
+combine-to = Combine to
+split-volume-size = Split to volumes, bytes
+split-presets = Presets
+split-size-invalid = Enter a size such as 10M, 700M or 4092M.
+split-too-small = { $name } is not larger than one volume.
+split-volumes = { $count ->
+    [one] Makes 1 file
+   *[other] Makes { $count } files
+} of up to { $size }.
+combine-parts = { $count ->
+    [one] 1 piece
+   *[other] { $count } pieces
+}, { $size } in all.
+split = Split
+combine = Combine
+pending-split = Splitting { $name }…
+pending-combine = Combining { $name }…
+completed-split = Split { $name }
+completed-combine = Combined { $name }
+split-exists = { $name } already exists. Choose another folder, or move it away first.
+split-changed = { $name } changed while it was being split.
+combine-not-first = Choose the first piece, the file ending in .001.

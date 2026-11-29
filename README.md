@@ -51,6 +51,10 @@ context drawers, dialogs, toasts and a progress footer.
   while it runs. COSMIC up to at least epoch 1.11 keeps them in `com.system76.CosmicTk`,
   while newer libcosmic reads them from the theme; the app reads both, and a value set in
   the theme wins.
+- **Split File… and Combine Files…** like 7-Zip: right-click a file to cut it into
+  `name.001`, `name.002`, … of a size such as 10M, 700M or 4092M (7-Zip's units, powers
+  of 1024), and right-click a `.001` to join the pieces again. Both show progress and can be
+  cancelled without leaving partial files behind.
 - **Zoom and views** like COSMIC Files: **View → Zoom In / Default Size / Zoom Out**
   (Ctrl+=, Ctrl+0, Ctrl+-, or Ctrl+scroll) from 50% to 500%, and **Grid View / List View**
   (Ctrl+2, Ctrl+1). The list and the grid keep their own zoom, and both are saved.
@@ -233,6 +237,7 @@ The layout follows COSMIC Files, so its conventions carry over.
 | `src/mime_icon.rs` | Icons from shared-mime-info | `src/mime_icon.rs` |
 | `src/trash.rs` | Move to Trash, undo, delete permanently (`trash` crate, freedesktop Trash) | `src/trash/` (gvfs) |
 | `src/checksum.rs` | Hash methods of 7-Zip's CRC menu and parsing of `7zz h` output | none (7-Zip FM's CRC menu) |
+| `src/split.rs` | Split File and Combine Files (plain byte pieces, not archives) | none (7-Zip FM's Split File / Combine Files) |
 | `src/toolkit.rs` | Icon theme and fonts from `com.system76.CosmicTk`, for COSMIC releases that keep them there | none (built into the libcosmic COSMIC Files uses) |
 | `src/watcher.rs` | Debounced `notify` watcher for the folders tabs show | `src/app.rs` (watcher subscription) |
 | `src/dnd.rs` | Dropped `text/uri-list` | `src/clipboard.rs` |

@@ -866,7 +866,7 @@ impl Tab {
             packed_size: None,
             modified: entry.modified.clone(),
             entry: None,
-            children: None,
+            children: entry.children,
             encrypted: false,
             icon,
             selected: false,
@@ -979,6 +979,8 @@ impl Tab {
             }
             let ordering = match heading {
                 Heading::Name => natural_cmp(&a.name, &b.name),
+                // Folders show how many items they hold, and sort by it
+                Heading::Size if a.is_dir && b.is_dir => a.children.cmp(&b.children),
                 Heading::Size => a.size.cmp(&b.size),
                 Heading::Packed => a.packed_size.cmp(&b.packed_size),
                 Heading::Modified => a.modified.cmp(&b.modified),

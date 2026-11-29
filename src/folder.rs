@@ -15,6 +15,8 @@ pub struct FsEntry {
     pub size: u64,
     pub modified: Option<String>,
     pub hidden: bool,
+    /// Number of entries in a folder, hidden ones included, as COSMIC Files counts.
+    pub children: Option<usize>,
 }
 
 /// Formats a file time in the local time zone, like 7-Zip lists them.
@@ -40,7 +42,13 @@ pub fn scan(dir: &Path) -> Result<Vec<FsEntry>, String> {
             ),
             Err(_) => (false, 0, None),
         };
+        let children = if is_dir {
+            fs::read_dir(&path).ok().map(Iterator::count)
+        } else {
+            None
+        };
         entries.push(FsEntry {
+            children,
             hidden: name.starts_with('.'),
             name,
             path,

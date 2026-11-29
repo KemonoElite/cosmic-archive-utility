@@ -75,6 +75,14 @@ pub enum Operation {
         archive: PathBuf,
         password: Option<String>,
     },
+    /// Cuts a file into `name.001`, `name.002`, … like 7-Zip's Split File.
+    Split {
+        source: PathBuf,
+        dest_dir: PathBuf,
+        volume_size: u64,
+    },
+    /// Joins `name.001` and the pieces after it, like 7-Zip's Combine Files.
+    Combine { first: PathBuf, dest_dir: PathBuf },
     /// Calculates checksums of files and folders on disk, or of entries of an archive,
     /// which are extracted to a private folder first.
     Checksum {
@@ -136,6 +144,8 @@ impl Operation {
             | Self::Test { archive, .. } => archive,
             Self::Create { output, .. } => output,
             Self::Checksum { archive, dir, .. } => archive.as_deref().unwrap_or(dir),
+            Self::Split { source, .. } => source,
+            Self::Combine { first, .. } => first,
         }
     }
 
@@ -150,6 +160,8 @@ impl Operation {
             | Self::Test { password, .. }
             | Self::Checksum { password, .. }
             | Self::Create { password, .. } => *password = Some(new_password),
+            // Plain files, no password
+            Self::Split { .. } | Self::Combine { .. } => {}
         }
         self
     }
@@ -181,6 +193,11 @@ impl Operation {
             }
             Self::Rename { .. } => fl!("pending-rename", name = name),
             Self::Test { .. } => fl!("pending-test", name = name),
+            Self::Split { .. } => fl!("pending-split", name = name),
+            Self::Combine { first, .. } => fl!(
+                "pending-combine",
+                name = crate::split::combined_name(first).unwrap_or(name)
+            ),
             Self::Checksum { method, names, .. } => fl!(
                 "pending-checksum",
                 method = method.label(),
@@ -204,6 +221,11 @@ impl Operation {
             Self::Rename { .. } => fl!("completed-rename", name = name),
             Self::Test { .. } => fl!("completed-test", name = name),
             Self::Checksum { .. } => String::new(),
+            Self::Split { .. } => fl!("completed-split", name = name),
+            Self::Combine { first, .. } => fl!(
+                "completed-combine",
+                name = crate::split::combined_name(first).unwrap_or(name)
+            ),
         }
     }
 
@@ -264,6 +286,24 @@ impl Operation {
                 } else {
                     Err(Error::Failed(fl!("extracted-file-missing")))
                 }
+            }
+            Self::Split {
+                source,
+                dest_dir,
+                volume_size,
+            } => crate::split::split(&source, &dest_dir, volume_size, &controller)
+                .await
+                .map(|first| Outcome {
+                    path: Some(first),
+                    ..Outcome::default()
+                }),
+            Self::Combine { first, dest_dir } => {
+                crate::split::combine(&first, &dest_dir, &controller)
+                    .await
+                    .map(|file| Outcome {
+                        path: Some(file),
+                        ..Outcome::default()
+                    })
             }
             Self::Checksum {
                 method,

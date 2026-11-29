@@ -153,7 +153,7 @@ impl Controller {
             .unwrap_or_default()
     }
 
-    fn set_current(&self, current: &str) {
+    pub(crate) fn set_current(&self, current: &str) {
         if let Ok(mut c) = self.inner.current.lock() {
             current.clone_into(&mut c);
         }

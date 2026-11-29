@@ -102,6 +102,19 @@ fn folder_context_menu(tab: &Tab, children: &mut Vec<menu::Item<TabAction, Strin
     children.push(menu::Item::Divider);
     children.push(item(fl!("move-to-trash"), Action::Delete));
     children.push(item(fl!("delete-permanently"), Action::DeletePermanently));
+    // 7-Zip's Split File and Combine Files, after Delete as there, for one file
+    if selected == 1 && selected_dirs == 0 {
+        let first_piece = tab
+            .selected()
+            .next()
+            .and_then(|i| i.fs_path.as_deref())
+            .is_some_and(|p| crate::split::combined_name(p).is_some());
+        children.push(menu::Item::Divider);
+        children.push(item(fl!("split-file"), Action::SplitFile));
+        if first_piece {
+            children.push(item(fl!("combine-files"), Action::CombineFiles));
+        }
+    }
     children.push(menu::Item::Divider);
     children.push(item(fl!("show-details"), Action::ToggleDetails));
 }
@@ -320,17 +333,6 @@ pub fn menu_bar<'a>(
                         menu::Item::Divider,
                         menu_button_optional(fl!("go-up"), Action::GoUp, ready),
                         menu::Item::Divider,
-                        menu::Item::Folder(
-                            fl!("sort-by"),
-                            vec![
-                                sort_item(fl!("sort-a-z"), Heading::Name, true),
-                                sort_item(fl!("sort-z-a"), Heading::Name, false),
-                                sort_item(fl!("sort-newest-first"), Heading::Modified, false),
-                                sort_item(fl!("sort-oldest-first"), Heading::Modified, true),
-                                sort_item(fl!("sort-smallest-to-largest"), Heading::Size, true),
-                                sort_item(fl!("sort-largest-to-smallest"), Heading::Size, false),
-                            ],
-                        ),
                         menu::Item::CheckBox(
                             fl!("show-hidden"),
                             None,
@@ -358,6 +360,18 @@ pub fn menu_bar<'a>(
                         menu::Item::Button(fl!("menu-settings"), None, Action::Settings),
                         menu::Item::Divider,
                         menu::Item::Button(fl!("menu-about"), None, Action::About),
+                    ],
+                ),
+                // Its own menu, as in COSMIC Files
+                (
+                    fl!("sort"),
+                    vec![
+                        sort_item(fl!("sort-a-z"), Heading::Name, true),
+                        sort_item(fl!("sort-z-a"), Heading::Name, false),
+                        sort_item(fl!("sort-newest-first"), Heading::Modified, false),
+                        sort_item(fl!("sort-oldest-first"), Heading::Modified, true),
+                        sort_item(fl!("sort-smallest-to-largest"), Heading::Size, true),
+                        sort_item(fl!("sort-largest-to-smallest"), Heading::Size, false),
                     ],
                 ),
             ],
