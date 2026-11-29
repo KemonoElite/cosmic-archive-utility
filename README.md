@@ -104,6 +104,15 @@ context drawers, dialogs, toasts and a progress footer.
   optional AES-256 passwords and, for 7z, encrypted file names.
 - **Passwords**: locked archives show an unlock page; operations that need a password ask for
   it and retry. The password is remembered for the tab.
+- **Open in New Window** (Shift+Enter) for folders and archives, like COSMIC Files: each
+  window is its own process. **Rename…** (F2) works on files and folders on disk too, with
+  only the name before the extension selected so typing keeps `.pdf`.
+- **Drag items out** into COSMIC Files, the desktop or any app that takes files: press on
+  a selected item and drag. Items inside an archive (nested ones too) are extracted in the
+  background as soon as the drag starts, into a private folder the drop target copies
+  from; files in a folder are handed over as they are. A click on an item of a larger
+  selection keeps the selection until the button is released, so several items can be
+  dragged at once.
 - **Drag and drop** files onto the window to add them to the open archive, or drop archives on
   the welcome page to open them.
 - **Test integrity**, details drawer (type, method, solid, ratio, CRC, comments...), recent
@@ -179,10 +188,11 @@ Paths may also be `file://` URIs.
 | Ctrl+O / Ctrl+N | Open archive / New archive |
 | Ctrl+E / Ctrl+Shift+E | Extract to… / Extract here |
 | Ctrl+Shift+A | Add files to the archive, or the selection to a new archive |
-| F2 / Delete | Rename / Delete (in a folder: move to Trash) |
+| F2 / Delete | Rename (in an archive or a folder) / Delete (in a folder: move to Trash) |
 | Shift+Delete | Delete permanently, after confirming |
 | Enter, Backspace, Alt+Up | Open item, go up (out of an archive at its top level) |
 | Ctrl+Enter | Open folder or archive in a new tab |
+| Shift+Enter | Open folder or archive in a new window |
 | Ctrl+L | Type a location |
 | Ctrl+H | Show hidden files |
 | Ctrl+T | New tab |
@@ -280,7 +290,8 @@ The layout follows COSMIC Files, so its conventions carry over.
 - RAR archives need a 7-Zip built with RAR support (`rarSupport = true` in the NixOS module).
 - Formats other than 7z, zip, tar and wim are read-only (a 7-Zip limitation). Compressed
   tarballs and split volumes are read-only too.
-- Dragging items out of the archive into a file manager is not implemented yet.
+- Dropping items dragged out of a large archive waits until they are extracted; most of
+  the time that is already done by the time the pointer gets there.
 
 ## License
 

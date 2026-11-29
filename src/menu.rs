@@ -86,6 +86,11 @@ fn folder_context_menu(tab: &Tab, children: &mut Vec<menu::Item<TabAction, Strin
     }
     if selected_archives + selected_dirs > 0 {
         children.push(item(fl!("open-in-new-tab"), Action::OpenInNewTab));
+        children.push(item(fl!("open-in-new-window"), Action::OpenInNewWindow));
+    }
+    if selected == 1 {
+        children.push(menu::Item::Divider);
+        children.push(item(fl!("rename"), Action::Rename));
     }
     if selected_dirs > 0 {
         children.push(item(fl!("add-to-sidebar"), Action::AddToSidebar));
@@ -278,7 +283,8 @@ pub fn menu_bar<'a>(
                         menu_button_optional(
                             fl!("rename"),
                             Action::Rename,
-                            writable && selected == 1,
+                            // Inside an archive that can be changed, or a file on disk
+                            selected == 1 && (writable || (ready && !in_archive)),
                         ),
                         if in_archive {
                             menu_button_optional(

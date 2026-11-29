@@ -72,6 +72,7 @@ pub enum Action {
     OpenArchive,
     OpenAsArchive,
     OpenInNewTab,
+    OpenInNewWindow,
     OpenRecent(usize),
     Quit,
     Reload,
@@ -238,6 +239,11 @@ pub enum DialogPage {
     Delete {
         entity: Entity,
         paths: Vec<String>,
+    },
+    /// A new name for a file or folder on disk.
+    RenameFile {
+        path: PathBuf,
+        name: String,
     },
     /// Confirms deleting files on disk without the Trash.
     DeleteFiles {
@@ -523,6 +529,26 @@ impl App {
         self.tab_model.data::<Tab>(entity).map(|tab| (entity, tab))
     }
 
+    /// Asks for a new name for a file or folder on disk. The name is selected
+    /// without its extension, so typing keeps ".pdf", as in COSMIC Files.
+    fn rename_file(&mut self, path: PathBuf) -> Task<Message> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem_chars = if path.is_dir() {
+            name.chars().count()
+        } else {
+            crate::archive::split_extension(&name).0.chars().count()
+        };
+        self.dialog_pages
+            .push_back(DialogPage::RenameFile { path, name });
+        Task::batch([
+            widget::text_input::focus(self.dialog_text_input.clone()),
+            widget::text_input::select_range(self.dialog_text_input.clone(), 0, stem_chars),
+        ])
+    }
+
     fn push_dialog(&mut self, page: DialogPage) -> Task<Message> {
         self.dialog_pages.push_back(page);
         // Prefilled names are selected, so typing replaces them
@@ -619,6 +645,7 @@ impl App {
     fn insert_tab(&mut self, mut tab: Tab) -> Task<Message> {
         tab.columns = Column::validate(&self.config.columns);
         tab.set_view(self.config.view, self.config.icon_sizes);
+        tab.seven_zip.clone_from(&self.seven_zip);
         let entity = self.tab_model.insert().data(tab).closable().activate().id();
         self.sync_tab_header(entity);
         Task::batch([
@@ -1430,6 +1457,17 @@ impl App {
             Action::Quit => return self.exit(),
             Action::Reload => return self.load_tab(entity),
             Action::Rename => {
+                // A file or folder on disk
+                if let Some((_, tab)) = self.tab(Some(entity))
+                    && !tab.is_archive()
+                {
+                    let selected: Vec<PathBuf> =
+                        tab.selected().filter_map(|i| i.fs_path.clone()).collect();
+                    if let [path] = &selected[..] {
+                        return self.rename_file(path.clone());
+                    }
+                    return Task::none();
+                }
                 if let Some((_, tab)) = self.tab(Some(entity))
                     && tab.is_writable()
                     && let [path] = &tab.selected_paths()[..]
@@ -1567,6 +1605,21 @@ impl App {
                     .collect();
                 return Task::batch(tasks);
             }
+            Action::OpenInNewWindow => {
+                let Some((_, tab)) = self.tab(Some(entity)) else {
+                    return Task::none();
+                };
+                let paths: Vec<PathBuf> = tab
+                    .selected()
+                    .filter(|i| i.is_dir || i.is_archive)
+                    .filter_map(|i| i.fs_path.clone())
+                    .collect();
+                for path in paths {
+                    if let Err(err) = open_in_new_window(&path) {
+                        return self.error_dialog(err);
+                    }
+                }
+            }
             Action::TabNew => {
                 let dir = self
                     .tab(Some(entity))
@@ -1589,6 +1642,7 @@ impl App {
                     self.config.show_hidden,
                 );
                 tab.set_view(self.config.view, self.config.icon_sizes);
+                tab.seven_zip.clone_from(&self.seven_zip);
                 // A tab whose columns are being dragged has the newest ones
                 if tab.column_drag.is_none() {
                     tab.columns = Column::validate(&self.config.columns);
@@ -2793,6 +2847,34 @@ fn whole_seconds(time: &str) -> String {
         .to_string()
 }
 
+/// Starts another window of this app at `path`, as COSMIC Files does: a new process,
+/// so each window stands on its own.
+fn open_in_new_window(path: &Path) -> Result<(), String> {
+    // The command this app was started with: on NixOS that is the wrapper that sets
+    // up its environment, which the binary itself (`current_exe`) would skip
+    let started_as = std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .and_then(|arg0| {
+            if arg0.components().count() > 1 {
+                Some(arg0)
+            } else {
+                which::which(&arg0).ok()
+            }
+        })
+        .filter(|path| path.is_file());
+    let exe = match started_as {
+        Some(exe) => exe,
+        None => std::env::current_exe().map_err(|err| err.to_string())?,
+    };
+    std::process::Command::new(&exe)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map(|_child| ())
+        .map_err(|err| format!("{}: {err}", exe.display()))
+}
+
 /// The one file selected in a folder tab, if exactly one regular file is.
 fn single_selected_file(tab: &Tab) -> Option<PathBuf> {
     let mut selected = tab.selected();
@@ -3311,6 +3393,19 @@ impl Application for App {
                             fl!("temp-files-failed", items = failed)
                         }));
                     }
+                    DialogPage::RenameFile { path, name } => {
+                        let to = path.with_file_name(name.trim());
+                        if to.symlink_metadata().is_ok() {
+                            return self.error_dialog(fl!("item-already-exists"));
+                        }
+                        if let Err(err) = std::fs::rename(&path, &to) {
+                            return self.error_dialog(format!("{}: {err}", display_path(&path)));
+                        }
+                        // Show the new name, selected
+                        let dir = to.parent().map(Path::to_path_buf).unwrap_or_default();
+                        let (refresh, _) = self.refresh_folder(&dir, Some(to));
+                        return refresh;
+                    }
                     DialogPage::Combine { first, dest, .. } => {
                         return self.operation(Operation::Combine {
                             first,
@@ -3328,7 +3423,9 @@ impl Application for App {
                     *front = page;
                 }
             }
-            Message::Dropped(paths) => {
+            Message::Dropped(mut paths) => {
+                // A drag out of this window that came back: those are private copies
+                paths.retain(|p| !crate::drag::is_own_temporary(p));
                 if paths.is_empty() || !self.dialog_pages.is_empty() {
                     return Task::none();
                 }
@@ -3619,6 +3716,7 @@ impl Application for App {
                 let found_now = self.seven_zip.is_none() && bin.is_some();
                 self.seven_zip = bin;
                 self.seven_zip_version = version;
+                self.apply_tab_options();
                 if found_now {
                     // Tabs that failed for lack of 7-Zip can load now
                     let entities: Vec<Entity> = self.tab_model.iter().collect();
@@ -3722,6 +3820,55 @@ impl Application for App {
 
         let dialog = match page {
             DialogPage::NewArchive(new_archive) => self.new_archive_dialog_view(new_archive),
+            DialogPage::RenameFile { path, name } => {
+                let trimmed = name.trim();
+                let old = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let target = path.with_file_name(trimmed);
+                let problem = if trimmed.is_empty() || trimmed == old {
+                    Some(String::new())
+                } else if trimmed == "." || trimmed == ".." {
+                    Some(fl!("name-invalid", filename = trimmed))
+                } else if trimmed.contains('/') {
+                    Some(fl!("name-no-slashes"))
+                } else if target.symlink_metadata().is_ok() {
+                    Some(fl!("item-already-exists"))
+                } else {
+                    None
+                };
+                let complete = problem.is_none().then_some(Message::DialogComplete);
+                let mut dialog = widget::dialog()
+                    .title(fl!("rename-item", name = old))
+                    .primary_action(
+                        widget::button::suggested(fl!("rename-button"))
+                            .on_press_maybe(complete.clone()),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+                    .control(
+                        widget::column::with_children([
+                            widget::text::body(fl!("new-name")).into(),
+                            widget::text_input("", name.as_str())
+                                .id(self.dialog_text_input.clone())
+                                .on_input(move |name| {
+                                    Message::DialogUpdate(DialogPage::RenameFile {
+                                        path: path.clone(),
+                                        name,
+                                    })
+                                })
+                                .on_submit_maybe(complete.map(|m| move |_| m.clone()))
+                                .into(),
+                        ])
+                        .spacing(space_xxs),
+                    );
+                if let Some(problem) = problem.filter(|p| !p.is_empty()) {
+                    dialog = dialog.control(widget::text::caption(problem));
+                }
+                dialog
+            }
             DialogPage::Rename { entity, from, name } => {
                 let trimmed = name.trim();
                 let exists = self.tab_model.data::<Tab>(*entity).is_some_and(|tab| {

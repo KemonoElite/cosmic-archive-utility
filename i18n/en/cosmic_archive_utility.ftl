@@ -388,3 +388,6 @@ temp-files-failed = { $items ->
     [one] 1 temporary item could not be deleted
    *[other] { $items } temporary items could not be deleted
 }
+
+# Windows
+open-in-new-window = Open in New Window

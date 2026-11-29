@@ -175,6 +175,12 @@ pub struct Item {
 #[derive(Clone, Debug)]
 pub enum Message {
     Click(Option<usize>),
+    /// The left button was released over an item.
+    ClickRelease(usize),
+    /// The left button was released elsewhere in the item area.
+    PressEnded,
+    DragStarted,
+    DragEnded,
     DoubleClick(usize),
     RightClick(usize),
     Hover(usize),
@@ -286,6 +292,13 @@ pub struct Tab {
     pub icon_sizes: IconSizes,
     /// Width of the item area the last time it was drawn.
     view_width: std::cell::Cell<f32>,
+    /// The 7-Zip binary, to extract items dragged out of the archive.
+    pub seven_zip: Option<PathBuf>,
+    /// The left button went down on an item: moving now drags the selection.
+    press_on_item: bool,
+    /// A click on an item of a larger selection selects only it when released,
+    /// unless the selection was dragged instead, as in COSMIC Files.
+    pending_select_only: Option<usize>,
 }
 
 impl Tab {
@@ -329,6 +342,9 @@ impl Tab {
             view: View::List,
             icon_sizes: IconSizes::default(),
             view_width: std::cell::Cell::new(800.0),
+            seven_zip: None,
+            press_on_item: false,
+            pending_select_only: None,
         }
     }
 
@@ -828,6 +844,59 @@ impl Tab {
         }
     }
 
+    /// What dragging the selection out of the window hands over, if it can be
+    /// dragged now: the press was on an item, and archive items can be extracted.
+    pub fn drag_source(&self) -> Option<crate::drag::DragSource> {
+        if !self.press_on_item || self.selected_count() == 0 {
+            return None;
+        }
+        if !self.is_archive() {
+            let paths: Vec<PathBuf> = self.selected().filter_map(|i| i.fs_path.clone()).collect();
+            return (!paths.is_empty()).then_some(crate::drag::DragSource::Files(paths));
+        }
+        let listing = self.listing.as_ref()?;
+        if self.needs_password_for_selection() && self.password.is_none() {
+            // Nothing could be extracted for the drop
+            return None;
+        }
+        let base = self.selection_parent();
+        let names = self
+            .selected()
+            .map(|i| {
+                let relative = i.path.strip_prefix(base.as_str()).unwrap_or(&i.path);
+                relative.trim_start_matches('/').to_string()
+            })
+            .collect();
+        Some(crate::drag::DragSource::Archive(
+            crate::drag::ArchiveItems {
+                bin: self.seven_zip.clone()?,
+                archive: self.path.clone(),
+                password: self.password.clone(),
+                tarball: listing.is_tarball(),
+                entries: self.selected_command_paths_with_volumes(),
+                strip_prefix: base,
+                names,
+            },
+        ))
+    }
+
+    /// The item area, from which the selection can be dragged into other apps. It
+    /// is always wrapped, so its widget state (scrolling) survives the selection.
+    fn draggable<'a>(&'a self, content: Element<'a, Message>) -> Element<'a, Message> {
+        let mut source = widget::DndSource::<Message, crate::drag::DragData>::with_id(
+            content,
+            widget::Id::new("item-drag"),
+        )
+        .action(cosmic::iced::clipboard::dnd::DndAction::Copy)
+        .on_start(Some(Message::DragStarted))
+        .on_finish(Some(Message::DragEnded))
+        .on_cancel(Some(Message::DragEnded));
+        if let Some(drag) = self.drag_source() {
+            source = source.drag_content(move || crate::drag::DragData::start(&drag));
+        }
+        source.into()
+    }
+
     /// Looks every icon up again, after the icon theme changed.
     pub fn refresh_icons(&mut self) {
         let size = self.icon_size();
@@ -1135,6 +1204,7 @@ impl Tab {
         let mut commands = Vec::new();
         match message {
             Message::Click(None) => {
+                self.press_on_item = false;
                 if !modifiers.control() && !modifiers.shift() {
                     for item in &mut self.items {
                         item.selected = false;
@@ -1146,6 +1216,8 @@ impl Tab {
                 if index >= self.items.len() {
                     return commands;
                 }
+                self.press_on_item = true;
+                self.pending_select_only = None;
                 if modifiers.shift() {
                     let anchor = self.anchor.unwrap_or(index);
                     let (start, end) = if anchor <= index {
@@ -1160,6 +1232,10 @@ impl Tab {
                 } else if modifiers.control() {
                     self.items[index].selected = !self.items[index].selected;
                     self.anchor = Some(index);
+                } else if self.items[index].selected && self.selected_count() > 1 {
+                    // Maybe the start of dragging the whole selection
+                    self.pending_select_only = Some(index);
+                    self.anchor = Some(index);
                 } else {
                     self.select_only(index);
                     if self.single_click {
@@ -1167,6 +1243,17 @@ impl Tab {
                     }
                 }
             }
+            Message::ClickRelease(index) => {
+                self.press_on_item = false;
+                if self.pending_select_only.take() == Some(index) && index < self.items.len() {
+                    self.select_only(index);
+                }
+            }
+            Message::PressEnded | Message::DragEnded => {
+                self.press_on_item = false;
+                self.pending_select_only = None;
+            }
+            Message::DragStarted => self.pending_select_only = None,
             Message::DoubleClick(index) => {
                 if !self.single_click && !modifiers.control() && !modifiers.shift() {
                     commands.extend(self.activate(index));
@@ -1804,6 +1891,7 @@ impl Tab {
 
         widget::mouse_area(button)
             .on_press(Message::Click(Some(index)))
+            .on_release(Message::ClickRelease(index))
             .on_double_click(Message::DoubleClick(index))
             .on_right_press(Message::RightClick(index))
             .on_enter(Message::Hover(index))
@@ -1858,7 +1946,9 @@ impl Tab {
         // The id container keeps widget state (scroll position, double clicks) across
         // the rebuilds done by the responsive container.
         widget::id_container(
-            widget::mouse_area(scrollable).on_press(Message::Click(None)),
+            widget::mouse_area(scrollable)
+                .on_press(Message::Click(None))
+                .on_release(Message::PressEnded),
             self.list_id.clone(),
         )
         .into()
@@ -1944,6 +2034,7 @@ impl Tab {
                 let cell = widget::tooltip(
                     widget::mouse_area(button)
                         .on_press(Message::Click(Some(index)))
+                        .on_release(Message::ClickRelease(index))
                         .on_double_click(Message::DoubleClick(index))
                         .on_right_press(Message::RightClick(index))
                         .on_enter(Message::Hover(index))
@@ -1968,7 +2059,9 @@ impl Tab {
             .width(Length::Fill)
             .height(Length::Fill);
         widget::id_container(
-            widget::mouse_area(scrollable).on_press(Message::Click(None)),
+            widget::mouse_area(scrollable)
+                .on_press(Message::Click(None))
+                .on_release(Message::PressEnded),
             self.list_id.clone(),
         )
         .into()
@@ -2091,7 +2184,8 @@ impl Tab {
             self.empty_view()
         } else if self.view == View::Grid {
             widget::responsive(move |size| {
-                widget::id_container(self.grid_view(size), self.view_id.clone()).into()
+                widget::id_container(self.draggable(self.grid_view(size)), self.view_id.clone())
+                    .into()
             })
             .into()
         } else {
@@ -2108,7 +2202,7 @@ impl Tab {
                         widget::container(rule::horizontal(1))
                             .padding([0, spacing.space_s])
                             .into(),
-                        self.list_view(size, condensed, &layout),
+                        self.draggable(self.list_view(size, condensed, &layout)),
                     ]),
                     self.view_id.clone(),
                 )

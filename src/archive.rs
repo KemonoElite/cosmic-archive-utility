@@ -468,7 +468,7 @@ pub fn unique_path(path: &Path) -> PathBuf {
 }
 
 /// Splits `photo.tar.gz` into (`photo`, `.tar.gz`) and `notes.txt` into (`notes`, `.txt`).
-fn split_extension(name: &str) -> (&str, &str) {
+pub fn split_extension(name: &str) -> (&str, &str) {
     let lower = name.to_ascii_lowercase();
     for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
         if lower.ends_with(compound) && lower.len() > compound.len() {

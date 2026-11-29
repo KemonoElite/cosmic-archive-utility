@@ -37,6 +37,7 @@ pub fn key_binds() -> HashMap<KeyBind, Action> {
     bind!([Alt], Key::Named(Named::ArrowUp), GoUp);
     bind!([Alt], Key::Named(Named::ArrowLeft), GoUp);
     bind!([Ctrl], Key::Named(Named::Enter), OpenInNewTab);
+    bind!([Shift], Key::Named(Named::Enter), OpenInNewWindow);
     bind!([], Key::Named(Named::F5), Reload);
     bind!([Ctrl], Key::Character("r".into()), Reload);
     bind!([Ctrl], Key::Character("a".into()), SelectAll);

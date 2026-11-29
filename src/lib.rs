@@ -15,6 +15,7 @@ pub mod benchmark;
 pub mod checksum;
 pub mod config;
 mod dnd;
+mod drag;
 pub mod folder;
 mod key_bind;
 mod localize;
