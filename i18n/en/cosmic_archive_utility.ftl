@@ -313,3 +313,10 @@ copied = Copied to the clipboard
 
 # Columns
 reset-columns = Reset Columns
+
+# Zoom and views, as in COSMIC Files
+zoom-in = Zoom In
+default-size = Default Size
+zoom-out = Zoom Out
+grid-view = Grid View
+list-view = List View

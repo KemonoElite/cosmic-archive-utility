@@ -19,11 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::Action;
 use crate::archive::{ArchiveTree, Listing, file_name, join, parent};
+use crate::config::{IconSizes, View};
 use crate::folder::{self, FsEntry};
 use crate::sevenzip;
 use crate::{fl, format_size, menu, mime_icon};
-
-pub const ICON_SIZE: u16 = 32;
 
 const NAME_MIN_WIDTH: f32 = 240.0;
 const SIZE_WIDTH: f32 = 110.0;
@@ -190,6 +189,8 @@ pub enum Message {
     GoUp,
     ItemDown,
     ItemUp,
+    ItemLeft,
+    ItemRight,
     Open,
     PasswordInput(String),
     PasswordSubmit,
@@ -281,6 +282,10 @@ pub struct Tab {
     pub column_drag: Option<ColumnDrag>,
     /// Width of the header the last time it was drawn, to lay columns out in updates.
     list_width: std::cell::Cell<f32>,
+    pub view: View,
+    pub icon_sizes: IconSizes,
+    /// Width of the item area the last time it was drawn.
+    view_width: std::cell::Cell<f32>,
 }
 
 impl Tab {
@@ -321,6 +326,9 @@ impl Tab {
             columns: Column::defaults(),
             column_drag: None,
             list_width: std::cell::Cell::new(800.0),
+            view: View::List,
+            icon_sizes: IconSizes::default(),
+            view_width: std::cell::Cell::new(800.0),
         }
     }
 
@@ -463,7 +471,8 @@ impl Tab {
     /// Scrolls so the item at `index` is near the top third of the list.
     fn scroll_to_index(&mut self, index: usize) -> Command {
         let height = self.viewport.map_or(600.0, |(_, h)| h);
-        let y = (index as f32 * Self::row_height() - height / 3.0).max(0.0);
+        let (top, _) = self.item_span(index);
+        let y = (top - height / 3.0).max(0.0);
         self.viewport = Some((y, height));
         Command::ScrollTo(y)
     }
@@ -806,13 +815,47 @@ impl Tab {
         self.folders_first = folders_first;
     }
 
-    fn fs_item(entry: &FsEntry) -> Item {
-        let is_archive = !entry.is_dir && folder::is_archive_name(&entry.name);
-        let icon = if entry.is_dir {
-            mime_icon::folder_icon(ICON_SIZE)
+    /// Size of the icons in the current view and zoom.
+    pub fn icon_size(&self) -> u16 {
+        self.icon_sizes.icon_size(self.view)
+    }
+
+    fn item_icon(name: &str, is_dir: bool, size: u16) -> icon::Handle {
+        if is_dir {
+            mime_icon::folder_icon(size)
         } else {
-            mime_icon::mime_icon(mime_icon::mime_for_name(&entry.name), ICON_SIZE)
-        };
+            mime_icon::mime_icon(mime_icon::mime_for_name(name), size)
+        }
+    }
+
+    /// Looks every icon up again, after the icon theme changed.
+    pub fn refresh_icons(&mut self) {
+        let size = self.icon_size();
+        for item in &mut self.items {
+            item.icon = Self::item_icon(&item.name, item.is_dir, size);
+        }
+    }
+
+    /// Switches between list and grid, or zooms. Icons are looked up again at
+    /// the new size, so they stay sharp.
+    pub fn set_view(&mut self, view: View, icon_sizes: IconSizes) {
+        if self.view == view && self.icon_sizes == icon_sizes {
+            return;
+        }
+        let old_size = self.icon_size();
+        self.view = view;
+        self.icon_sizes = icon_sizes;
+        let size = self.icon_size();
+        if size != old_size {
+            for item in &mut self.items {
+                item.icon = Self::item_icon(&item.name, item.is_dir, size);
+            }
+        }
+    }
+
+    fn fs_item(entry: &FsEntry, icon_size: u16) -> Item {
+        let is_archive = !entry.is_dir && folder::is_archive_name(&entry.name);
+        let icon = Self::item_icon(&entry.name, entry.is_dir, icon_size);
         Item {
             name: entry.name.clone(),
             path: entry.name.clone(),
@@ -846,7 +889,7 @@ impl Tab {
             entry,
             children: Some(self.tree.child_count(path)),
             encrypted: false,
-            icon: mime_icon::folder_icon(ICON_SIZE),
+            icon: mime_icon::folder_icon(self.icon_size()),
             selected: false,
         }
     }
@@ -854,7 +897,7 @@ impl Tab {
     fn file_item(&self, index: usize) -> Option<Item> {
         let entry = self.listing.as_ref()?.entries.get(index)?;
         let name = file_name(&entry.path).to_string();
-        let icon = mime_icon::mime_icon(mime_icon::mime_for_name(&name), ICON_SIZE);
+        let icon = mime_icon::mime_icon(mime_icon::mime_for_name(&name), self.icon_size());
         Some(Item {
             name,
             path: entry.path.clone(),
@@ -884,7 +927,7 @@ impl Tab {
                     .iter()
                     .filter(|e| self.show_hidden || !e.hidden)
                     .filter(|e| term.is_empty() || e.name.to_lowercase().contains(&term))
-                    .map(Self::fs_item),
+                    .map(|e| Self::fs_item(e, self.icon_size())),
             );
         } else if let Some(listing) = self.listing.clone() {
             if self.search.is_empty() {
@@ -984,17 +1027,75 @@ impl Tab {
         }
     }
 
-    fn row_height() -> f32 {
+    /// Height of a list row, its separator line included.
+    fn row_height(&self) -> f32 {
         let space_xxs = theme::spacing().space_xxs;
-        f32::from(ICON_SIZE + 2 * space_xxs) + 1.0
+        f32::from(self.icon_sizes.icon_size(View::List) + 2 * space_xxs) + 1.0
+    }
+
+    /// Width and height of a grid cell, and the room between rows.
+    fn grid_cell(&self) -> (f32, f32, f32) {
+        let cosmic_theme::Spacing {
+            space_xxxs,
+            space_xxs,
+            ..
+        } = theme::spacing();
+        let icon = f32::from(self.grid_icon_size());
+        // Two lines of name below the icon
+        let text_height = 2.0 * 20.0;
+        let width = (icon + 6.0 * f32::from(space_xxs)).max(96.0);
+        let height = icon + text_height + 4.0 * f32::from(space_xxxs) + f32::from(space_xxs);
+        (width, height, f32::from(space_xxs))
+    }
+
+    /// Grid cells per row in an item area `width` wide, and the room inside its padding.
+    fn grid_columns_for(&self, width: f32) -> (usize, f32) {
+        let (cell_width, _, spacing) = self.grid_cell();
+        let available = (width - 2.0 * f32::from(theme::spacing().space_s)).max(cell_width);
+        let columns = (((available + spacing) / (cell_width + spacing)) as usize).max(1);
+        (columns, available)
+    }
+
+    fn grid_columns(&self) -> usize {
+        self.grid_columns_for(self.view_width.get()).0
+    }
+
+    /// Scrolls to the first selected item, or the top, after the view or zoom changed.
+    pub fn scroll_to_selection(&mut self) -> Command {
+        match self.items.iter().position(|i| i.selected) {
+            Some(index) => self.scroll_to_index(index),
+            None => {
+                self.reset_scroll();
+                Command::ScrollTo(0.0)
+            }
+        }
+    }
+
+    fn grid_icon_size(&self) -> u16 {
+        self.icon_sizes.icon_size(View::Grid)
+    }
+
+    /// Top and bottom of the item at `index` in the scrolled content.
+    fn item_span(&self, index: usize) -> (f32, f32) {
+        match self.view {
+            View::List => {
+                let row_height = self.row_height();
+                let top = index as f32 * row_height;
+                (top, top + row_height)
+            }
+            View::Grid => {
+                let (_, cell_height, spacing) = self.grid_cell();
+                let row = index / self.grid_columns();
+                let top = row as f32 * (cell_height + spacing) + spacing;
+                (top, top + cell_height)
+            }
+        }
     }
 
     /// Keeps the item at `index` inside the visible part of the list.
     fn scroll_to_item(&self, index: usize) -> Option<Command> {
         let (offset, height) = self.viewport?;
-        let row_height = Self::row_height();
-        let top = index as f32 * row_height;
-        let bottom = top + row_height;
+        let (top, bottom) = self.item_span(index);
         if top < offset {
             Some(Command::ScrollTo(top))
         } else if bottom > offset + height {
@@ -1004,8 +1105,10 @@ impl Tab {
         }
     }
 
-    fn move_selection(&mut self, down: bool, extend: bool) -> Vec<Command> {
-        if self.items.is_empty() {
+    /// Moves the selection `step` items forward or back: one in the list, a row
+    /// or one item in the grid.
+    fn move_selection(&mut self, down: bool, step: usize, extend: bool) -> Vec<Command> {
+        if self.items.is_empty() || step == 0 {
             return Vec::new();
         }
         let last_selected = if down {
@@ -1015,8 +1118,8 @@ impl Tab {
         };
         let next = match last_selected {
             None => 0,
-            Some(i) if down => (i + 1).min(self.items.len() - 1),
-            Some(i) => i.saturating_sub(1),
+            Some(i) if down => (i + step).min(self.items.len() - 1),
+            Some(i) => i.saturating_sub(step),
         };
         if extend {
             self.items[next].selected = true;
@@ -1145,8 +1248,19 @@ impl Tab {
                     }
                 }
             }
-            Message::ItemDown => commands.extend(self.move_selection(true, modifiers.shift())),
-            Message::ItemUp => commands.extend(self.move_selection(false, modifiers.shift())),
+            Message::ItemDown | Message::ItemUp => {
+                let step = match self.view {
+                    View::List => 1,
+                    View::Grid => self.grid_columns(),
+                };
+                let down = matches!(message, Message::ItemDown);
+                commands.extend(self.move_selection(down, step, modifiers.shift()));
+            }
+            Message::ItemLeft | Message::ItemRight if self.view == View::Grid => {
+                let right = matches!(message, Message::ItemRight);
+                commands.extend(self.move_selection(right, 1, modifiers.shift()));
+            }
+            Message::ItemLeft | Message::ItemRight => {}
             Message::Open => {
                 let selected: Vec<usize> = self
                     .items
@@ -1521,10 +1635,9 @@ impl Tab {
                 .spacing(space_xxxs);
             if heading == Heading::Name {
                 // Over the icons
-                label = label.push(
-                    widget::space::horizontal()
-                        .width(Length::Fixed(f32::from(ICON_SIZE + space_xxs - space_xxxs))),
-                );
+                label = label.push(widget::space::horizontal().width(Length::Fixed(f32::from(
+                    self.icon_size() + space_xxs - space_xxxs,
+                ))));
             }
             let mut text = widget::text::heading(Self::heading_label(heading))
                 .wrapping(Wrapping::None)
@@ -1592,7 +1705,7 @@ impl Tab {
         layout: &[(Heading, f32)],
     ) -> Element<'_, Message> {
         let cosmic_theme::Spacing { space_xxs, .. } = theme::spacing();
-        let row_height = f32::from(ICON_SIZE + 2 * space_xxs);
+        let row_height = f32::from(self.icon_size() + 2 * space_xxs);
         let single_line = |text: String| {
             widget::text::body(text)
                 .wrapping(Wrapping::None)
@@ -1638,7 +1751,7 @@ impl Tab {
                         .push(
                             widget::icon::icon(item.icon.clone())
                                 .content_fit(cosmic::iced::ContentFit::Contain)
-                                .size(ICON_SIZE),
+                                .size(self.icon_size()),
                         )
                         .push(name_column)
                         .into()
@@ -1689,7 +1802,7 @@ impl Tab {
         layout: &[(Heading, f32)],
     ) -> Element<'_, Message> {
         let cosmic_theme::Spacing { space_s, .. } = theme::spacing();
-        let row_height = Self::row_height();
+        let row_height = self.row_height();
 
         // Only build the rows that can be seen, the rest are replaced by space
         let (offset, height) = self.viewport.unwrap_or((0.0, size.height));
@@ -1728,6 +1841,116 @@ impl Tab {
         // Rows capture their own clicks, a click anywhere else clears the selection.
         // The id container keeps widget state (scroll position, double clicks) across
         // the rebuilds done by the responsive container.
+        widget::id_container(
+            widget::mouse_area(scrollable).on_press(Message::Click(None)),
+            self.list_id.clone(),
+        )
+        .into()
+    }
+
+    /// Items as icons with their names below, in rows that fill the width.
+    fn grid_view(&self, size: Size) -> Element<'_, Message> {
+        let cosmic_theme::Spacing {
+            space_xxxs,
+            space_xxs,
+            space_s,
+            ..
+        } = theme::spacing();
+        let (cell_width, cell_height, spacing) = self.grid_cell();
+        let icon_size = self.icon_size();
+
+        // As many cells as fit, the room left over spread between them
+        self.view_width.set(size.width);
+        let (columns, available) = self.grid_columns_for(size.width);
+        let column_spacing = if columns > 1 {
+            ((available - columns as f32 * cell_width) / (columns - 1) as f32).max(spacing)
+        } else {
+            spacing
+        };
+        let row_pitch = cell_height + spacing;
+        let rows = self.items.len().div_ceil(columns);
+
+        // Only build the rows that can be seen, as in the list
+        let (offset, height) = self.viewport.unwrap_or((0.0, size.height));
+        let height = height.max(size.height);
+        let max_offset = (rows as f32 * row_pitch + spacing - height).max(0.0);
+        let offset = offset.clamp(0.0, max_offset);
+        let overscan = 2;
+        let first = ((offset / row_pitch) as usize).saturating_sub(overscan);
+        let last = (((offset + height) / row_pitch) as usize + 1 + overscan).min(rows);
+        let first = first.min(last);
+
+        let mut column = widget::column::with_capacity(last - first + 2)
+            .spacing(spacing)
+            .padding([spacing as u16, space_s]);
+        if first > 0 {
+            column = column.push(
+                widget::space::vertical().height(Length::Fixed(first as f32 * row_pitch - spacing)),
+            );
+        }
+        for row_index in first..last {
+            let start = row_index * columns;
+            let end = (start + columns).min(self.items.len());
+            let mut row = widget::row::with_capacity(columns).spacing(column_spacing);
+            for index in start..end {
+                let item = &self.items[index];
+                let mut name = widget::row::with_capacity(2)
+                    .spacing(space_xxxs)
+                    .align_y(Alignment::Center);
+                if item.encrypted {
+                    name = name.push(
+                        icon::from_name("system-lock-screen-symbolic")
+                            .size(12)
+                            .icon(),
+                    );
+                }
+                name = name.push(
+                    widget::text::body(item.name.clone())
+                        .align_x(Alignment::Center)
+                        .wrapping(Wrapping::WordOrGlyph)
+                        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2))),
+                );
+                let content = widget::column::with_capacity(2)
+                    .spacing(space_xxxs)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill)
+                    .push(
+                        widget::icon::icon(item.icon.clone())
+                            .content_fit(cosmic::iced::ContentFit::Contain)
+                            .size(icon_size),
+                    )
+                    .push(name);
+                let button = widget::button::custom(content)
+                    .width(Length::Fixed(cell_width))
+                    .height(Length::Fixed(cell_height))
+                    .padding([space_xxxs, space_xxs])
+                    .class(button_style(item.selected, self.hovered == Some(index)));
+                let cell = widget::tooltip(
+                    widget::mouse_area(button)
+                        .on_press(Message::Click(Some(index)))
+                        .on_double_click(Message::DoubleClick(index))
+                        .on_right_press(Message::RightClick(index))
+                        .on_enter(Message::Hover(index))
+                        .on_exit(Message::Unhover(index)),
+                    widget::text::body(item.name.clone()),
+                    widget::tooltip::Position::Bottom,
+                );
+                row = row.push(cell);
+            }
+            column = column.push(row);
+        }
+        if last < rows {
+            column = column.push(
+                widget::space::vertical()
+                    .height(Length::Fixed((rows - last) as f32 * row_pitch - spacing)),
+            );
+        }
+
+        let scrollable = widget::scrollable(column)
+            .id(self.scrollable_id.clone())
+            .on_scroll(Message::Scroll)
+            .width(Length::Fill)
+            .height(Length::Fill);
         widget::id_container(
             widget::mouse_area(scrollable).on_press(Message::Click(None)),
             self.list_id.clone(),
@@ -1850,12 +2073,18 @@ impl Tab {
 
         let content: Element<'a, Message> = if self.items.is_empty() {
             self.empty_view()
+        } else if self.view == View::Grid {
+            widget::responsive(move |size| {
+                widget::id_container(self.grid_view(size), self.view_id.clone()).into()
+            })
+            .into()
         } else {
             widget::responsive(move |size| {
                 let spacing = theme::spacing();
                 // The header's content width, inside its padding
                 let available = size.width - 2.0 * f32::from(spacing.space_s + spacing.space_xxs);
                 self.list_width.set(available);
+                self.view_width.set(size.width);
                 let (condensed, layout) = self.column_layout(available);
                 widget::id_container(
                     widget::column::with_children([

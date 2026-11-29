@@ -26,7 +26,12 @@ pub enum AppTheme {
 }
 
 impl AppTheme {
+    /// The theme, with the icon theme and fonts chosen in COSMIC Settings.
     pub fn theme(&self) -> theme::Theme {
+        crate::toolkit::apply(self.base_theme())
+    }
+
+    fn base_theme(&self) -> theme::Theme {
         match self {
             Self::Dark => {
                 let mut t = theme::system_dark();
@@ -40,6 +45,93 @@ impl AppTheme {
             }
             Self::System => theme::system_preference(),
         }
+    }
+}
+
+/// How a tab shows its items.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum View {
+    #[default]
+    List,
+    Grid,
+}
+
+/// Icon size of the list at 100% zoom.
+pub const ICON_SIZE_LIST: u16 = 32;
+/// Icon size of the grid at 100% zoom.
+pub const ICON_SIZE_GRID: u16 = 64;
+const ZOOM_DEFAULT: u16 = 100;
+const ZOOM_MIN: u16 = 50;
+const ZOOM_MAX: u16 = 500;
+const ZOOM_STEP: u16 = 25;
+
+/// Zoom of each view in percent, like COSMIC Files.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct IconSizes {
+    pub list: u16,
+    pub grid: u16,
+}
+
+impl Default for IconSizes {
+    fn default() -> Self {
+        Self {
+            list: ZOOM_DEFAULT,
+            grid: ZOOM_DEFAULT,
+        }
+    }
+}
+
+impl IconSizes {
+    fn scaled(percent: u16, base: u16) -> u16 {
+        let percent = u32::from(percent.clamp(ZOOM_MIN, ZOOM_MAX));
+        (u32::from(base) * percent / 100) as u16
+    }
+
+    /// Icon size in pixels in `view`.
+    pub fn icon_size(&self, view: View) -> u16 {
+        match view {
+            View::List => Self::scaled(self.list, ICON_SIZE_LIST),
+            View::Grid => Self::scaled(self.grid, ICON_SIZE_GRID),
+        }
+    }
+
+    pub const fn zoom(&self, view: View) -> u16 {
+        match view {
+            View::List => self.list,
+            View::Grid => self.grid,
+        }
+    }
+
+    const fn zoom_mut(&mut self, view: View) -> &mut u16 {
+        match view {
+            View::List => &mut self.list,
+            View::Grid => &mut self.grid,
+        }
+    }
+
+    /// The next step up, also snapping an odd value to the steps.
+    pub fn zoom_in(&mut self, view: View) {
+        let zoom = self.zoom_mut(view);
+        *zoom = ((*zoom / ZOOM_STEP + 1) * ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
+    }
+
+    pub fn zoom_out(&mut self, view: View) {
+        let zoom = self.zoom_mut(view);
+        *zoom =
+            ((*zoom).div_ceil(ZOOM_STEP).saturating_sub(1) * ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
+    }
+
+    pub const fn zoom_default(&mut self, view: View) {
+        *self.zoom_mut(view) = ZOOM_DEFAULT;
+    }
+
+    pub const fn can_zoom_in(&self, view: View) -> bool {
+        self.zoom(view) < ZOOM_MAX
+    }
+
+    pub const fn can_zoom_out(&self, view: View) -> bool {
+        self.zoom(view) > ZOOM_MIN
     }
 }
 
@@ -190,6 +282,8 @@ pub struct Config {
     pub favorites: Vec<Favorite>,
     /// Order and widths of the item list's columns.
     pub columns: Vec<crate::tab::Column>,
+    pub view: View,
+    pub icon_sizes: IconSizes,
 }
 
 impl Default for Config {
@@ -208,6 +302,8 @@ impl Default for Config {
             seven_zip_path: String::new(),
             favorites: Favorite::defaults(),
             columns: crate::tab::Column::defaults(),
+            view: View::List,
+            icon_sizes: IconSizes::default(),
         }
     }
 }
@@ -277,5 +373,43 @@ impl State {
         recent.insert(0, path);
         recent.truncate(RECENT_ARCHIVES_MAX);
         recent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_steps() {
+        let mut sizes = IconSizes::default();
+        sizes.zoom_in(View::List);
+        assert_eq!(sizes.list, 125);
+        assert_eq!(sizes.icon_size(View::List), 40);
+        sizes.zoom_out(View::List);
+        sizes.zoom_out(View::List);
+        assert_eq!(sizes.list, 75);
+        // Snaps to a step
+        sizes.list = 110;
+        sizes.zoom_in(View::List);
+        assert_eq!(sizes.list, 125);
+        sizes.list = 110;
+        sizes.zoom_out(View::List);
+        assert_eq!(sizes.list, 100);
+        // Limits
+        for _ in 0..40 {
+            sizes.zoom_in(View::Grid);
+        }
+        assert_eq!(sizes.grid, 500);
+        assert!(!sizes.can_zoom_in(View::Grid));
+        for _ in 0..40 {
+            sizes.zoom_out(View::Grid);
+        }
+        assert_eq!(sizes.grid, 50);
+        assert_eq!(sizes.icon_size(View::Grid), 32);
+        sizes.zoom_default(View::Grid);
+        assert_eq!(sizes.grid, 100);
+        // The list zoom is its own
+        assert_eq!(sizes.list, 100);
     }
 }

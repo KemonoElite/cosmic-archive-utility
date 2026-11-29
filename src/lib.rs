@@ -22,6 +22,7 @@ mod mime_icon;
 pub mod operation;
 pub mod sevenzip;
 mod tab;
+mod toolkit;
 mod trash;
 mod watcher;
 

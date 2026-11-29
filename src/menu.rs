@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 
 use crate::app::{Action, Message};
 use crate::checksum::HashMethod;
-use crate::config::Config;
+use crate::config::{Config, View};
 use crate::fl;
 use crate::tab::{self, Heading, Tab};
 
@@ -293,6 +293,31 @@ pub fn menu_bar<'a>(
                 (
                     fl!("view"),
                     vec![
+                        menu_button_optional(
+                            fl!("zoom-in"),
+                            Action::ZoomIn,
+                            config.icon_sizes.can_zoom_in(config.view),
+                        ),
+                        menu::Item::Button(fl!("default-size"), None, Action::ZoomDefault),
+                        menu_button_optional(
+                            fl!("zoom-out"),
+                            Action::ZoomOut,
+                            config.icon_sizes.can_zoom_out(config.view),
+                        ),
+                        menu::Item::Divider,
+                        menu::Item::CheckBox(
+                            fl!("grid-view"),
+                            None,
+                            config.view == View::Grid,
+                            Action::ViewGrid,
+                        ),
+                        menu::Item::CheckBox(
+                            fl!("list-view"),
+                            None,
+                            config.view == View::List,
+                            Action::ViewList,
+                        ),
+                        menu::Item::Divider,
                         menu_button_optional(fl!("go-up"), Action::GoUp, ready),
                         menu::Item::Divider,
                         menu::Item::Folder(

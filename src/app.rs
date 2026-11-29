@@ -22,7 +22,7 @@ use crate::archive::{
     ArchiveFormat, CompressionLevel, OPEN_GLOBS, file_name, join, parent, volume_set,
 };
 use crate::checksum::{self, HashMethod};
-use crate::config::{AppTheme, Config, ExtractLayout, Favorite, OverwriteMode, State};
+use crate::config::{AppTheme, Config, ExtractLayout, Favorite, OverwriteMode, State, View};
 use crate::dnd::DroppedFiles;
 use crate::folder::{self, FsEntry};
 use crate::key_bind::key_binds;
@@ -61,6 +61,8 @@ pub enum Action {
     ExtractTo,
     GoUp,
     ItemDown,
+    ItemLeft,
+    ItemRight,
     ItemUp,
     NewArchive,
     Open,
@@ -84,6 +86,11 @@ pub enum Action {
     ToggleDetails,
     ToggleFoldersFirst,
     ToggleShowHidden,
+    ViewGrid,
+    ViewList,
+    ZoomDefault,
+    ZoomIn,
+    ZoomOut,
 }
 
 impl MenuAction for Action {
@@ -245,6 +252,11 @@ pub enum Message {
         Result<Arc<crate::archive::Listing>, sevenzip::Error>,
     ),
     ModifiersChanged(Modifiers),
+    /// The icon theme or fonts may have changed: apply them and look icons up again.
+    ToolkitChanged,
+    RefreshIcons,
+    /// The mouse wheel turned: zooms when Ctrl is held.
+    WheelScrolled(f32),
     Scanned(Entity, PathBuf, Result<Vec<FsEntry>, String>),
     /// Files changed on disk in a watched folder.
     FilesChanged(Vec<PathBuf>),
@@ -542,6 +554,7 @@ impl App {
 
     fn insert_tab(&mut self, mut tab: Tab) -> Task<Message> {
         tab.columns = Column::validate(&self.config.columns);
+        tab.set_view(self.config.view, self.config.icon_sizes);
         let entity = self.tab_model.insert().data(tab).closable().activate().id();
         self.sync_tab_header(entity);
         Task::batch([
@@ -944,6 +957,31 @@ impl App {
     }
 
     /// Scrolls a tab's list back to the top.
+    /// Applies the theme with the icon theme and fonts from COSMIC Settings, then
+    /// looks the file icons up again in the (maybe new) icon theme.
+    fn apply_toolkit(&self) -> Task<Message> {
+        cosmic::command::set_theme(self.config.app_theme.theme())
+            .chain(Task::done(cosmic::Action::App(Message::RefreshIcons)))
+    }
+
+    /// Keeps the selection in sight in the active tab after the view or zoom changed.
+    fn scroll_to_selection(&mut self) -> Task<Message> {
+        let entity = self.tab_model.active();
+        let Some(tab) = self.tab_model.data_mut::<Tab>(entity) else {
+            return Task::none();
+        };
+        match tab.scroll_to_selection() {
+            tab::Command::ScrollTo(y) => scrollable::scroll_to(
+                tab.scrollable_id.clone(),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(y),
+                },
+            ),
+            _ => Task::none(),
+        }
+    }
+
     fn scroll_top(&self, entity: Entity) -> Task<Message> {
         match self.tab_model.data::<Tab>(entity) {
             Some(tab) => scrollable::scroll_to(
@@ -1217,6 +1255,34 @@ impl App {
             }
             Action::GoUp => return self.tab_message(Some(entity), tab::Message::GoUp),
             Action::ItemDown => return self.tab_message(Some(entity), tab::Message::ItemDown),
+            Action::ItemLeft => return self.tab_message(Some(entity), tab::Message::ItemLeft),
+            Action::ItemRight => return self.tab_message(Some(entity), tab::Message::ItemRight),
+            Action::ViewGrid | Action::ViewList => {
+                let view = if action == Action::ViewGrid {
+                    View::Grid
+                } else {
+                    View::List
+                };
+                if view != self.config.view {
+                    config_set!(self, view, view);
+                    self.apply_tab_options();
+                    return self.scroll_to_selection();
+                }
+            }
+            Action::ZoomIn | Action::ZoomOut | Action::ZoomDefault => {
+                let view = self.config.view;
+                let mut sizes = self.config.icon_sizes;
+                match action {
+                    Action::ZoomIn => sizes.zoom_in(view),
+                    Action::ZoomOut => sizes.zoom_out(view),
+                    _ => sizes.zoom_default(view),
+                }
+                if sizes != self.config.icon_sizes {
+                    config_set!(self, icon_sizes, sizes);
+                    self.apply_tab_options();
+                    return self.scroll_to_selection();
+                }
+            }
             Action::ItemUp => return self.tab_message(Some(entity), tab::Message::ItemUp),
             Action::NewArchive => {
                 let dest = self.tab(Some(entity)).map(|(_, t)| t.containing_dir());
@@ -1399,6 +1465,7 @@ impl App {
                     self.config.single_click,
                     self.config.show_hidden,
                 );
+                tab.set_view(self.config.view, self.config.icon_sizes);
                 // A tab whose columns are being dragged has the newest ones
                 if tab.column_drag.is_none() {
                     tab.columns = Column::validate(&self.config.columns);
@@ -2546,6 +2613,16 @@ impl Application for App {
         (app, Task::batch(tasks))
     }
 
+    /// Dark and light switched: libcosmic applies the system theme as it is, so add
+    /// the icon theme and fonts again.
+    fn system_theme_mode_update(
+        &mut self,
+        _keys: &[&'static str],
+        _new_theme: &cosmic::cosmic_theme::ThemeMode,
+    ) -> Task<Message> {
+        self.apply_toolkit()
+    }
+
     fn nav_context_menu(&self) -> Option<Vec<widget::menu::Tree<cosmic::Action<Message>>>> {
         let menus = self
             .nav_model
@@ -2938,6 +3015,26 @@ impl Application for App {
                 }
             }
             Message::ModifiersChanged(modifiers) => self.modifiers = modifiers,
+            Message::ToolkitChanged => return self.apply_toolkit(),
+            Message::RefreshIcons => {
+                crate::mime_icon::clear_cache();
+                let entities: Vec<Entity> = self.tab_model.iter().collect();
+                for entity in entities {
+                    if let Some(tab) = self.tab_model.data_mut::<Tab>(entity) {
+                        tab.refresh_icons();
+                    }
+                }
+            }
+            Message::WheelScrolled(y) => {
+                if self.modifiers.control() && y != 0.0 {
+                    let action = if y > 0.0 {
+                        Action::ZoomIn
+                    } else {
+                        Action::ZoomOut
+                    };
+                    return self.update(Message::Action(None, action));
+                }
+            }
             Message::PasswordChecked(entity, archive, password, result) => {
                 if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
                     && tab.path == archive
@@ -3087,9 +3184,7 @@ impl Application for App {
             Message::Surface(action) => {
                 return cosmic::task::message(cosmic::Action::Surface(action));
             }
-            Message::SystemThemeModeChange => {
-                return cosmic::command::set_theme(self.config.app_theme.theme());
-            }
+            Message::SystemThemeModeChange => return self.apply_toolkit(),
             Message::TabActivate(entity) => {
                 self.tab_model.activate(entity);
                 self.sync_nav();
@@ -3631,6 +3726,8 @@ impl Application for App {
                 _ => None,
             }),
             watcher::subscription(),
+            // Icon theme and fonts set by COSMIC releases that keep them here
+            crate::toolkit::LegacyToolkit::subscription().map(|_| Message::ToolkitChanged),
             Config::subscription().map(|update| {
                 if !update.errors.is_empty() {
                     log::info!(
@@ -3642,6 +3739,20 @@ impl Application for App {
                 Message::Config(update.config)
             }),
         ];
+
+        // Ctrl + wheel zooms, as in COSMIC Files
+        subscriptions.push(event::listen_with(
+            |event, _status, _window_id| match event {
+                Event::Mouse(cosmic::iced::mouse::Event::WheelScrolled { delta }) => {
+                    let y = match delta {
+                        cosmic::iced::mouse::ScrollDelta::Lines { y, .. }
+                        | cosmic::iced::mouse::ScrollDelta::Pixels { y, .. } => y,
+                    };
+                    Some(Message::WheelScrolled(y))
+                }
+                _ => None,
+            },
+        ));
 
         // Follow the pointer anywhere in the window while a column is dragged
         if self

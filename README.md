@@ -47,6 +47,13 @@ context drawers, dialogs, toasts and a progress footer.
   Entries of an archive, nested ones included, are extracted to a temporary folder that is
   deleted afterwards. MD5, XXH64, SHA-384, SHA-512 and SHA3-256 need a recent 7-Zip (the
   `_7zz` in nixpkgs has them).
+- **Follows your icon theme and fonts** from COSMIC Settings, including changes made
+  while it runs. COSMIC up to at least epoch 1.11 keeps them in `com.system76.CosmicTk`,
+  while newer libcosmic reads them from the theme; the app reads both, and a value set in
+  the theme wins.
+- **Zoom and views** like COSMIC Files: **View → Zoom In / Default Size / Zoom Out**
+  (Ctrl+=, Ctrl+0, Ctrl+-, or Ctrl+scroll) from 50% to 500%, and **Grid View / List View**
+  (Ctrl+2, Ctrl+1). The list and the grid keep their own zoom, and both are saved.
 - **Arrange the columns**: drag the line between two headings to resize the column on
   its left, or drag a heading to move its column (Size before Name, for example).
   Clicking a heading still sorts by it. The layout is shared by all tabs and saved;
@@ -167,6 +174,9 @@ Paths may also be `file://` URIs.
 | Ctrl+F | Search the archive |
 | Ctrl+A | Select all |
 | Ctrl+I | Show details |
+| Ctrl+= or Ctrl++ / Ctrl+- / Ctrl+0 | Zoom in / Zoom out / Default size (also Ctrl+scroll) |
+| Ctrl+1 / Ctrl+2 | List view / Grid view |
+| Arrow keys | Move the selection (Left and Right in the grid), with Shift to extend it |
 | F5 / Ctrl+R | Reload |
 | Ctrl+, | Settings |
 | Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+W | Next tab / Previous tab / Close tab |
@@ -200,7 +210,7 @@ Settings are stored with cosmic-config in
 `~/.config/cosmic/io.github.KemonoElite.ArchiveUtility/v1/` and can be changed in the
 Settings drawer: theme, single click, folders first, extraction layout, what to do with
 existing items, showing extracted files, default format and compression, and the 7-Zip
-program. The sidebar places are kept in the `favorites` file there, and the list's column order and widths in `columns`. The 7-Zip binary is looked up in this order: the Settings value,
+program. The sidebar places are kept in the `favorites` file there, the list's column order and widths in `columns`, and the view and zoom in `view` and `icon_sizes`. The 7-Zip binary is looked up in this order: the Settings value,
 `$ARCHIVE_UTILITY_7ZZ`, the path baked in at build time (`ARCHIVE_UTILITY_7ZZ` when
 compiling), then `7zz` and `7z` in `$PATH`.
 
@@ -223,6 +233,7 @@ The layout follows COSMIC Files, so its conventions carry over.
 | `src/mime_icon.rs` | Icons from shared-mime-info | `src/mime_icon.rs` |
 | `src/trash.rs` | Move to Trash, undo, delete permanently (`trash` crate, freedesktop Trash) | `src/trash/` (gvfs) |
 | `src/checksum.rs` | Hash methods of 7-Zip's CRC menu and parsing of `7zz h` output | none (7-Zip FM's CRC menu) |
+| `src/toolkit.rs` | Icon theme and fonts from `com.system76.CosmicTk`, for COSMIC releases that keep them there | none (built into the libcosmic COSMIC Files uses) |
 | `src/watcher.rs` | Debounced `notify` watcher for the folders tabs show | `src/app.rs` (watcher subscription) |
 | `src/dnd.rs` | Dropped `text/uri-list` | `src/clipboard.rs` |
 | `src/operation.rs` | Extract, open, create, add, delete, rename, test | `src/operation/` |

@@ -44,6 +44,11 @@ impl MimeIconCache {
 static MIME_ICON_CACHE: LazyLock<Mutex<MimeIconCache>> =
     LazyLock::new(|| Mutex::new(MimeIconCache::default()));
 
+/// Forgets the icons looked up so far, after the icon theme changed.
+pub fn clear_cache() {
+    MIME_ICON_CACHE.lock().unwrap().cache.clear();
+}
+
 /// Guesses the type of an archive item from its name alone, as its content is not on disk.
 pub fn mime_for_name(name: &str) -> Mime {
     let cache = MIME_ICON_CACHE.lock().unwrap();

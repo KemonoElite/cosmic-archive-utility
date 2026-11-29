@@ -28,6 +28,10 @@ pub fn key_binds() -> HashMap<KeyBind, Action> {
     bind!([], Key::Named(Named::ArrowUp), ItemUp);
     bind!([Shift], Key::Named(Named::ArrowDown), ItemDown);
     bind!([Shift], Key::Named(Named::ArrowUp), ItemUp);
+    bind!([], Key::Named(Named::ArrowLeft), ItemLeft);
+    bind!([], Key::Named(Named::ArrowRight), ItemRight);
+    bind!([Shift], Key::Named(Named::ArrowLeft), ItemLeft);
+    bind!([Shift], Key::Named(Named::ArrowRight), ItemRight);
     bind!([], Key::Named(Named::Enter), Open);
     bind!([], Key::Named(Named::Backspace), GoUp);
     bind!([Alt], Key::Named(Named::ArrowUp), GoUp);
@@ -50,6 +54,15 @@ pub fn key_binds() -> HashMap<KeyBind, Action> {
     bind!([Ctrl], Key::Character("h".into()), ToggleShowHidden);
     bind!([Ctrl], Key::Character("l".into()), EditLocation);
     bind!([Ctrl], Key::Character("i".into()), ToggleDetails);
+
+    // View, as in COSMIC Files
+    bind!([Ctrl], Key::Character("=".into()), ZoomIn);
+    bind!([Ctrl], Key::Character("+".into()), ZoomIn);
+    bind!([Ctrl, Shift], Key::Character("+".into()), ZoomIn);
+    bind!([Ctrl], Key::Character("0".into()), ZoomDefault);
+    bind!([Ctrl], Key::Character("-".into()), ZoomOut);
+    bind!([Ctrl], Key::Character("1".into()), ViewList);
+    bind!([Ctrl], Key::Character("2".into()), ViewGrid);
 
     // Window
     bind!([Ctrl], Key::Character(",".into()), Settings);
