@@ -15,6 +15,27 @@ pub fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// In a Flatpak, points `$XDG_DATA_HOME` back at the user's real data folder, so the
+/// Trash is the one COSMIC Files shows (`~/.local/share/Trash`) rather than a private
+/// one in `~/.var/app/<id>/data`. Flatpak redirects `$XDG_DATA_HOME` into the sandbox
+/// and keeps the real value in `$HOST_XDG_DATA_HOME` when the user had set one.
+///
+/// It changes the process environment, so it must run first thing in `main`, before
+/// any other thread starts.
+pub fn use_host_data_home() {
+    if std::env::var_os("FLATPAK_ID").is_none() {
+        return;
+    }
+    let host = std::env::var_os("HOST_XDG_DATA_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".local/share")));
+    if let Some(host) = host.filter(|dir| dir.is_dir()) {
+        // SAFETY: called at the start of `main`, while the process has one thread
+        unsafe { std::env::set_var("XDG_DATA_HOME", host) };
+    }
+}
+
 /// Moves files and folders to the Trash.
 pub fn move_to_trash(paths: &[PathBuf]) -> Result<(), String> {
     trash::delete_all(paths).map_err(|err| err.to_string())

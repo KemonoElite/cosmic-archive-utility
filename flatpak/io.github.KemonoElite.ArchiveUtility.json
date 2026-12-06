@@ -1,0 +1,81 @@
+{
+  "id": "io.github.KemonoElite.ArchiveUtility",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "26.08",
+  "base": "com.system76.Cosmic.BaseApp",
+  "base-version": "stable",
+  "sdk": "org.freedesktop.Sdk",
+  "sdk-extensions": [
+    "org.freedesktop.Sdk.Extension.rust-stable"
+  ],
+  "command": "cosmic-archive-utility",
+  "finish-args": [
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--filesystem=host",
+    "--filesystem=xdg-config/cosmic:rw",
+    "--talk-name=com.system76.CosmicSettingsDaemon"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin"
+  },
+  "modules": [
+    {
+      "name": "7zip",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cd CPP/7zip/Bundles/Alone2 && make -j\"${FLATPAK_BUILDER_N_JOBS}\" -f ../../cmpl_gcc.mak",
+        "install -Dm0755 CPP/7zip/Bundles/Alone2/b/g/7zz -t /app/bin/",
+        "install -Dm0644 DOC/License.txt DOC/unRarLicense.txt -t \"/app/share/licenses/${FLATPAK_ID}/7zip/\""
+      ],
+      "sources": [
+        {
+          "type": "git",
+          "url": "https://github.com/ip7z/7zip.git",
+          "tag": "26.06",
+          "commit": "d3296e39e1f1f92c7b41c0c3848e65640428d42d",
+          "x-checker-data": {
+            "type": "git",
+            "tag-pattern": "^([\\d.]+)$"
+          }
+        }
+      ]
+    },
+    {
+      "name": "cosmic-archive-utility",
+      "buildsystem": "simple",
+      "build-options": {
+        "env": {
+          "CARGO_HOME": "/run/build/cosmic-archive-utility/cargo",
+          "ARCHIVE_UTILITY_7ZZ": "/app/bin/7zz",
+          "ARCHIVE_UTILITY_STDBUF": "/usr/bin/stdbuf"
+        }
+      },
+      "build-commands": [
+        "cargo --offline fetch --manifest-path Cargo.toml --verbose",
+        "cargo --offline build --release --verbose",
+        "install -Dm0755 target/release/cosmic-archive-utility -t /app/bin/",
+        "install -Dm0644 \"target/xdgen/${FLATPAK_ID}.desktop\" -t /app/share/applications/",
+        "install -Dm0644 \"target/xdgen/${FLATPAK_ID}.metainfo.xml\" -t /app/share/metainfo/",
+        "install -Dm0644 \"res/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg\" -t /app/share/icons/hicolor/scalable/apps/"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "..",
+          "skip": [
+            ".git",
+            ".flatpak-builder",
+            "build-dir",
+            "repo",
+            "target",
+            "result"
+          ]
+        },
+        "cargo-sources.json"
+      ]
+    }
+  ]
+}

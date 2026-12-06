@@ -121,6 +121,43 @@ context drawers, dialogs, toasts and a progress footer.
   theme, XDG portal file choosers, Fluent translations, desktop entry with archive MIME types,
   AppStream metainfo.
 
+## Install with Flatpak
+
+Every tagged release has a Flatpak bundle for x86_64 and aarch64 on its
+[Releases page](https://github.com/KemonoElite/cosmic-archive-utility/releases). Download
+the one for your machine and install it:
+
+```sh
+flatpak install --user ArchiveUtility-x86_64.flatpak
+flatpak run io.github.KemonoElite.ArchiveUtility
+```
+
+Flatpak fetches the Freedesktop runtime from Flathub the first time. The bundle has its
+own 7-Zip (`7zz`, with RAR support), so nothing else needs to be installed. Bundles from
+the latest commit are also attached to each run of the
+[Flatpak workflow](https://github.com/KemonoElite/cosmic-archive-utility/actions/workflows/flatpak.yml).
+
+The sandbox can read and write all your files (`--filesystem=host`), as an archive
+manager has to, and reads the COSMIC theme and toolkit settings from `~/.config/cosmic`.
+Moved-to-Trash files go to the same Trash as COSMIC Files.
+
+### Build the Flatpak yourself
+
+Needs `flatpak-builder`, `just`, and `python3` with `aiohttp` and `tomlkit` (all in
+`nix develop`):
+
+```sh
+just flatpak         # build and install for this user
+just flatpak-bundle  # or write ArchiveUtility.flatpak
+just flatpak-run     # run the installed Flatpak with debug logs
+```
+
+The manifest is `flatpak/io.github.KemonoElite.ArchiveUtility.json`. It builds 7-Zip from
+the official sources ([ip7z/7zip](https://github.com/ip7z/7zip)), then the app, on the
+Freedesktop 26.08 runtime with `com.system76.Cosmic.BaseApp`, like the COSMIC apps on
+Flathub. `just flatpak-sources` regenerates `flatpak/cargo-sources.json`, the list of
+crates flatpak-builder downloads, from `Cargo.lock`.
+
 ## Install on NixOS
 
 The flake provides a package, an overlay and a NixOS module.
@@ -229,6 +266,9 @@ add context actions to COSMIC Files' config file
 ]
 ```
 
+With the Flatpak, use `flatpak run io.github.KemonoElite.ArchiveUtility --compress %F`
+(and `--extract-here %F`) as the steps.
+
 ## Configuration
 
 Settings are stored with cosmic-config in
@@ -287,7 +327,8 @@ The layout follows COSMIC Files, so its conventions carry over.
 
 ## Limitations
 
-- RAR archives need a 7-Zip built with RAR support (`rarSupport = true` in the NixOS module).
+- RAR archives need a 7-Zip built with RAR support (`rarSupport = true` in the NixOS module;
+  the Flatpak's 7-Zip has it).
 - Formats other than 7z, zip, tar and wim are read-only (a 7-Zip limitation). Compressed
   tarballs and split volumes are read-only too.
 - Dropping items dragged out of a large archive waits until they are extracted; most of

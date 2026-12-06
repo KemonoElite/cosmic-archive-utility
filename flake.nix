@@ -88,6 +88,12 @@
             cargo
             clippy
             just
+            # `just flatpak`: flatpak-builder and the Cargo source generator's modules
+            flatpak-builder
+            (python3.withPackages (p: [
+              p.aiohttp
+              p.tomlkit
+            ]))
             rust-analyzer
             rustc
             rustfmt

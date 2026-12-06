@@ -78,6 +78,8 @@ fn arg_path(arg: &str) -> Option<PathBuf> {
 /// Runs application with these settings
 #[rustfmt::skip]
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
+    trash::use_host_data_home();
+
     let log_format = tracing_subscriber::fmt::format()
         .pretty()
         .with_line_number(true)

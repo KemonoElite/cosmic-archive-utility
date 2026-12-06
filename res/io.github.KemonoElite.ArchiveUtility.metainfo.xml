@@ -4,11 +4,12 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-only</project_license>
   <project_group>COSMIC</project_group>
-  <developer id="io.github.KemonoElite">
+  <developer id="io.github.kemonoelite">
     <name>KemonoElite</name>
   </developer>
   <url type="homepage">https://github.com/KemonoElite/cosmic-archive-utility</url>
   <url type="bugtracker">https://github.com/KemonoElite/cosmic-archive-utility/issues</url>
+  <url type="vcs-browser">https://github.com/KemonoElite/cosmic-archive-utility</url>
   <name>Archive Utility</name>
   <summary>Open, create and extract archives on the COSMIC desktop</summary>
   <description>
@@ -26,12 +27,43 @@
   <icon type="remote" height="256" width="256">https://raw.githubusercontent.com/KemonoElite/cosmic-archive-utility/main/res/icons/hicolor/scalable/apps/io.github.KemonoElite.ArchiveUtility.svg</icon>
   <provides>
     <id>com.system76.CosmicApplication</id>
-    <binaries>
-      <binary>cosmic-archive-utility</binary>
-    </binaries>
+    <binary>cosmic-archive-utility</binary>
   </provides>
   <requires>
     <display_length compare="ge">360</display_length>
   </requires>
   <content_rating type="oars-1.1"/>
+  <branding>
+    <color type="primary" scheme_preference="light">#ffdc92</color>
+    <color type="primary" scheme_preference="dark">#8f5c12</color>
+  </branding>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Browsing from the home folder into an archive</caption>
+      <image>https://raw.githubusercontent.com/KemonoElite/cosmic-archive-utility/main/res/screenshots/browse.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Details of a file inside an archive</caption>
+      <image>https://raw.githubusercontent.com/KemonoElite/cosmic-archive-utility/main/res/screenshots/details.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Creating a new archive</caption>
+      <image>https://raw.githubusercontent.com/KemonoElite/cosmic-archive-utility/main/res/screenshots/new-archive.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Comparing a download with its published checksum</caption>
+      <image>https://raw.githubusercontent.com/KemonoElite/cosmic-archive-utility/main/res/screenshots/checksums.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Grid view</caption>
+      <image>https://raw.githubusercontent.com/KemonoElite/cosmic-archive-utility/main/res/screenshots/grid.png</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.1.0" date="2026-12-05">
+      <description>
+        <p>First release, also available as a Flatpak.</p>
+      </description>
+    </release>
+  </releases>
 </component>

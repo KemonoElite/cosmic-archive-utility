@@ -79,6 +79,32 @@ install:
 uninstall:
     rm -f {{bin-dst}} {{desktop-dst}} {{metainfo-dst}} {{icon-dst}}
 
+flatpak-manifest := 'flatpak' / APPID + '.json'
+flatpak-generator := 'https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/9d86d336a39b9af38b86f114b6ce5820fe260f91/cargo/flatpak-cargo-generator.py'
+
+# Lists the crates in Cargo.lock for flatpak-builder (needs python3 with aiohttp and tomlkit)
+flatpak-sources:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p target
+    if [ ! -f target/flatpak-cargo-generator.py ]; then
+        curl -fsSL -o target/flatpak-cargo-generator.py '{{flatpak-generator}}'
+    fi
+    python3 target/flatpak-cargo-generator.py Cargo.lock -o flatpak/cargo-sources.json
+
+# Builds the Flatpak and installs it for this user
+flatpak: flatpak-sources
+    flatpak-builder --user --install --force-clean --install-deps-from=flathub --state-dir=.flatpak-builder build-dir {{flatpak-manifest}}
+
+# Builds ArchiveUtility.flatpak, a single file that `flatpak install` takes
+flatpak-bundle: flatpak-sources
+    flatpak-builder --force-clean --install-deps-from=flathub --state-dir=.flatpak-builder --repo=repo build-dir {{flatpak-manifest}}
+    flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo repo ArchiveUtility.flatpak {{APPID}}
+
+# Runs the installed Flatpak with debug logs
+flatpak-run *args:
+    flatpak run --env=RUST_LOG=cosmic_archive_utility=debug {{APPID}} {{args}}
+
 # Vendor dependencies locally
 vendor:
     #!/usr/bin/env bash
