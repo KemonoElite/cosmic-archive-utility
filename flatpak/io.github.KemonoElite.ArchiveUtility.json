@@ -26,7 +26,7 @@
       "name": "7zip",
       "buildsystem": "simple",
       "build-commands": [
-        "cd CPP/7zip/Bundles/Alone2 && make -j\"${FLATPAK_BUILDER_N_JOBS}\" -f ../../cmpl_gcc.mak",
+        "cd CPP/7zip/Bundles/Alone2 && make -j\"${FLATPAK_BUILDER_N_JOBS}\" -f ../../cmpl_gcc.mak CFLAGS_WARN_WALL='-Wall -Wextra'",
         "install -Dm0755 CPP/7zip/Bundles/Alone2/b/g/7zz -t /app/bin/",
         "install -Dm0644 DOC/License.txt DOC/unRarLicense.txt -t \"/app/share/licenses/${FLATPAK_ID}/7zip/\""
       ],
