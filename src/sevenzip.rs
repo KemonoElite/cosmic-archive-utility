@@ -8,11 +8,11 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -25,6 +25,10 @@ pub const ENV_BINARY: &str = "ARCHIVE_UTILITY_7ZZ";
 
 /// More paths than this are passed in a list file instead of on the command line.
 const MAX_ARG_PATHS: usize = 200;
+
+/// Exit code for "user break". With stdin closed it only happens when 7-Zip tried
+/// to prompt for a password.
+const EXIT_USER_BREAK: i32 = 255;
 
 /// Finds the 7-Zip binary: the configured one, `$ARCHIVE_UTILITY_7ZZ`, the path baked
 /// in at build time, then `7zz` and `7z` from `$PATH`.
@@ -64,6 +68,7 @@ pub async fn version(bin: &Path) -> Option<String> {
         })
 }
 
+/// Why a 7-Zip call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// No 7-Zip binary could be found.
@@ -114,6 +119,8 @@ struct ControllerInner {
 }
 
 impl Controller {
+    /// Asks the running call to stop. 7-Zip is killed and the call returns
+    /// [`Error::Cancelled`].
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::SeqCst);
         self.inner.notify.notify_waiters();
@@ -139,6 +146,7 @@ impl Controller {
         self.inner.progress.load(Ordering::Relaxed) as f32 / 10_000.0
     }
 
+    /// Sets the progress, clamped to 0.0..=1.0.
     pub fn set_progress(&self, progress: f32) {
         let value = (progress.clamp(0.0, 1.0) * 10_000.0) as u32;
         self.inner.progress.store(value, Ordering::Relaxed);
@@ -168,6 +176,7 @@ pub struct Invocation {
 }
 
 impl Invocation {
+    /// A process with `args` and no working directory of its own.
     pub fn new<I, S>(args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -202,6 +211,10 @@ impl Invocation {
     ///
     /// Must come after the archive name. The returned file has to stay alive until
     /// the process has finished.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if the list file could not be written.
     pub fn paths(
         mut self,
         paths: &[String],
@@ -210,7 +223,6 @@ impl Invocation {
             self.args.extend(paths.iter().map(OsString::from));
             return Ok((self, None));
         }
-        use std::io::Write;
         let mut list = tempfile::Builder::new()
             .prefix("archive-utility-list-")
             .tempfile()?;
@@ -236,6 +248,11 @@ pub fn password_arg(password: Option<&str>) -> OsString {
         arg.push(password);
     }
     arg
+}
+
+/// The `-p` switch only when a password is known, for commands that change an archive.
+pub fn known_password_arg(password: Option<&str>) -> Option<OsString> {
+    password.map(|password| password_arg(Some(password)))
 }
 
 /// Parses 7-Zip progress tokens such as `42% 7 + docs/report.pdf`.
@@ -309,6 +326,7 @@ fn clean_message(stderr: &str) -> String {
     lines.join("\n")
 }
 
+/// Turns a failed run into an [`Error`] from its stderr and exit code.
 fn classify(stderr: &str, code: Option<i32>, had_password: bool) -> Error {
     let lower = stderr.to_ascii_lowercase();
     let password_problem = lower.contains("wrong password")
@@ -321,8 +339,7 @@ fn classify(stderr: &str, code: Option<i32>, had_password: bool) -> Error {
             Error::PasswordRequired
         };
     }
-    // 255 is "user break", which only happens when 7-Zip tried to prompt for a password
-    if code == Some(255) && !had_password {
+    if code == Some(EXIT_USER_BREAK) && !had_password {
         return Error::PasswordRequired;
     }
     let message = clean_message(stderr);
@@ -353,6 +370,7 @@ fn command(bin: &Path, invocation: &Invocation) -> Command {
 /// Where progress output is read from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProgressFrom {
+    /// Progress is not reported.
     None,
     /// The main process prints progress on stdout (`-bsp1`).
     Stdout,
@@ -364,7 +382,14 @@ pub enum ProgressFrom {
 
 /// Runs 7-Zip, optionally with `producer`'s stdout piped into its stdin.
 ///
-/// Returns the main process' stdout.
+/// Returns the main process' stdout. Exit code 1 is a warning and counts as success.
+///
+/// # Errors
+///
+/// - [`Error::Cancelled`] when `controller` was cancelled; both processes are killed.
+/// - [`Error::PasswordRequired`] or [`Error::WrongPassword`] for encrypted content.
+/// - [`Error::Io`] when a process could not be started.
+/// - [`Error::Failed`] with 7-Zip's message for anything else.
 pub async fn run(
     bin: &Path,
     producer: Option<Invocation>,
@@ -435,13 +460,13 @@ pub async fn run(
         }
     }
 
-    // Exit code 1 is a warning, the operation still completed
     let ok = |code: Option<i32>| matches!(code, Some(0 | 1));
-    if let Some(producer_status) = producer_status
-        && !ok(producer_status.code())
-        && producer_status.code().is_some()
+    // A producer killed by a signal has no exit code, as with SIGPIPE once the main
+    // process stopped reading: then the main process' status decides
+    if let Some(code) = producer_status.and_then(|status| status.code())
+        && !ok(Some(code))
     {
-        return Err(classify(&stderr, producer_status.code(), had_password));
+        return Err(classify(&stderr, Some(code), had_password));
     }
     if !ok(status.code()) {
         return Err(classify(&stderr, status.code(), had_password));
@@ -461,6 +486,10 @@ fn is_stream_format(kind: &str) -> bool {
 
 /// Lists an archive. A tar inside a compression stream is listed through a pipe,
 /// so `.tar.gz` and friends show their real contents.
+///
+/// # Errors
+///
+/// See [`run`].
 pub async fn list(bin: &Path, archive: &Path, password: Option<&str>) -> Result<Listing, Error> {
     let controller = Controller::default();
     let main = Invocation::new(["l", "-slt", "-sccUTF-8"])
@@ -513,6 +542,11 @@ async fn list_tarball(
 }
 
 /// Checks `password` by testing one encrypted `entry` of the archive.
+///
+/// # Errors
+///
+/// [`Error::WrongPassword`] when the password does not open `entry`, otherwise see
+/// [`run`].
 pub async fn check_password(
     bin: &Path,
     archive: &Path,

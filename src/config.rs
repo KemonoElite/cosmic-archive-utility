@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+//! Settings (`Config`) and remembered state (`State`), stored with cosmic-config.
+
 use std::any::TypeId;
 use std::path::PathBuf;
 
@@ -13,11 +15,13 @@ use crate::app::App;
 use crate::archive::{ArchiveFormat, CompressionLevel};
 use crate::fl;
 
+/// Version of the stored config and state schema.
 pub const CONFIG_VERSION: u64 = 1;
 
 /// How many archives are remembered on the welcome page.
 pub const RECENT_ARCHIVES_MAX: usize = 8;
 
+/// The theme the user picked in Settings.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum AppTheme {
     Dark,
@@ -27,11 +31,11 @@ pub enum AppTheme {
 
 impl AppTheme {
     /// The theme, with the icon theme and fonts chosen in COSMIC Settings.
-    pub fn theme(&self) -> theme::Theme {
+    pub fn theme(self) -> theme::Theme {
         crate::toolkit::apply(self.base_theme())
     }
 
-    fn base_theme(&self) -> theme::Theme {
+    fn base_theme(self) -> theme::Theme {
         match self {
             Self::Dark => {
                 let mut t = theme::system_dark();
@@ -96,6 +100,7 @@ impl IconSizes {
         }
     }
 
+    /// Zoom of `view` in percent.
     pub const fn zoom(&self, view: View) -> u16 {
         match view {
             View::List => self.list,
@@ -116,6 +121,7 @@ impl IconSizes {
         *zoom = ((*zoom / ZOOM_STEP + 1) * ZOOM_STEP).clamp(ZOOM_MIN, ZOOM_MAX);
     }
 
+    /// The next step down, also snapping an odd value to the steps.
     pub fn zoom_out(&mut self, view: View) {
         let zoom = self.zoom_mut(view);
         *zoom =
@@ -150,6 +156,7 @@ pub enum Favorite {
 }
 
 impl Favorite {
+    /// The sidebar of a new installation.
     pub fn defaults() -> Vec<Self> {
         vec![
             Self::Home,
@@ -171,6 +178,7 @@ impl Favorite {
             .unwrap_or(Self::Path(path))
     }
 
+    /// Where the place is on this system; `None` when it has no such folder.
     pub fn path(&self) -> Option<PathBuf> {
         match self {
             Self::Home => dirs::home_dir(),
@@ -195,10 +203,7 @@ impl Favorite {
             Self::Pictures => fl!("pictures"),
             Self::Videos => fl!("videos"),
             Self::Root => fl!("filesystem"),
-            Self::Path(path) => path.file_name().map_or_else(
-                || path.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            ),
+            Self::Path(path) => crate::folder::display_name(path),
         }
     }
 
@@ -263,6 +268,7 @@ impl OverwriteMode {
     }
 }
 
+/// The user's settings. Missing keys take their [`Default`].
 #[derive(Clone, CosmicConfigEntry, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -309,6 +315,8 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The stored settings and the handler that saves changes, or the defaults when
+    /// the config cannot be opened.
     pub fn load() -> (Option<cosmic_config::Config>, Self) {
         match cosmic_config::Config::new(App::APP_ID, CONFIG_VERSION) {
             Ok(config_handler) => {
@@ -328,6 +336,7 @@ impl Config {
         }
     }
 
+    /// Changes made to the stored settings, by this or another instance.
     pub fn subscription() -> Subscription<cosmic_config::Update<Self>> {
         struct ConfigSubscription;
         cosmic_config::config_subscription(
@@ -338,6 +347,7 @@ impl Config {
     }
 }
 
+/// What the app remembers between runs, stored apart from the settings.
 #[derive(Clone, CosmicConfigEntry, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct State {
@@ -347,6 +357,7 @@ pub struct State {
 }
 
 impl State {
+    /// The stored state and the handler that saves changes, or the defaults.
     pub fn load() -> (Option<cosmic_config::Config>, Self) {
         match cosmic_config::Config::new_state(App::APP_ID, CONFIG_VERSION) {
             Ok(config_handler) => {

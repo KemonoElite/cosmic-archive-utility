@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+//! Icons for files by MIME type, looked up in the icon theme once per type and size.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
 use cosmic::widget::icon;
 use mime_guess::Mime;
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
 
+/// Shown for types the icon theme has no icon for.
 pub const FALLBACK_MIME_ICON: &str = "text-x-generic";
 
 #[derive(Debug, Eq, Hash, PartialEq)]
@@ -44,15 +48,22 @@ impl MimeIconCache {
 static MIME_ICON_CACHE: LazyLock<Mutex<MimeIconCache>> =
     LazyLock::new(|| Mutex::new(MimeIconCache::default()));
 
+/// The cache, also after a panic while it was held: a lookup either inserts a whole
+/// entry or none, so the cache is never left inconsistent.
+fn cache() -> MutexGuard<'static, MimeIconCache> {
+    MIME_ICON_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Forgets the icons looked up so far, after the icon theme changed.
 pub fn clear_cache() {
-    MIME_ICON_CACHE.lock().unwrap().cache.clear();
+    cache().cache.clear();
 }
 
 /// Guesses the type of an archive item from its name alone, as its content is not on disk.
 pub fn mime_for_name(name: &str) -> Mime {
-    let cache = MIME_ICON_CACHE.lock().unwrap();
-    cache
+    cache()
         .shared_mime_info
         .get_mime_types_from_file_name(name)
         .into_iter()
@@ -60,17 +71,18 @@ pub fn mime_for_name(name: &str) -> Mime {
         .unwrap_or_else(|| mime_guess::from_path(name).first_or_octet_stream())
 }
 
+/// The icon for `mime` at `size` pixels.
 pub fn mime_icon(mime: Mime, size: u16) -> icon::Handle {
-    let mut cache = MIME_ICON_CACHE.lock().unwrap();
-    match cache.get(MimeIconKey { mime, size }) {
-        Some(handle) => handle,
-        None => icon::from_name(FALLBACK_MIME_ICON)
+    let handle = cache().get(MimeIconKey { mime, size });
+    handle.unwrap_or_else(|| {
+        icon::from_name(FALLBACK_MIME_ICON)
             .prefer_svg(true)
             .size(size)
-            .handle(),
-    }
+            .handle()
+    })
 }
 
+/// The folder icon at `size` pixels.
 pub fn folder_icon(size: u16) -> icon::Handle {
     icon::from_name("folder")
         .prefer_svg(true)

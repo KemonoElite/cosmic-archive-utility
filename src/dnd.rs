@@ -2,12 +2,14 @@
 
 //! Files dropped on the window, from a file manager or the desktop.
 
-use cosmic::iced::clipboard::mime::AllowedMimeTypes;
 use std::borrow::Cow;
 use std::error::Error;
 use std::path::PathBuf;
+
+use cosmic::iced::clipboard::mime::AllowedMimeTypes;
 use url::Url;
 
+/// The local files of a `text/uri-list` drop; other URIs are ignored.
 #[derive(Clone, Debug, Default)]
 pub struct DroppedFiles(pub Vec<PathBuf>);
 

@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+//! Archive Utility: an archive manager for the COSMIC desktop that drives the 7-Zip
+//! command line program (`7zz`).
+//!
+//! The backend ([`sevenzip`], [`archive`], [`operation`], [`split`], [`checksum`],
+//! [`benchmark`]) has no UI dependencies beyond localized strings, so it is exercised
+//! directly by the integration tests. [`app`] is the libcosmic application around it.
+
+use std::path::PathBuf;
+
 use cosmic::app::Settings;
 use cosmic::iced::{Limits, Size};
-use std::path::PathBuf;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -29,24 +37,18 @@ mod toolkit;
 mod trash;
 mod watcher;
 
-//TODO: translate, add more levels?
+/// Formats a byte count with decimal (SI) units: `1.5 MB`, `512 B`.
 pub fn format_size(size: u64) -> String {
-    const KB: u64 = 1000;
-    const MB: u64 = 1000 * KB;
-    const GB: u64 = 1000 * MB;
-    const TB: u64 = 1000 * GB;
-
-    if size >= TB {
-        format!("{:.1} TB", size as f64 / TB as f64)
-    } else if size >= GB {
-        format!("{:.1} GB", size as f64 / GB as f64)
-    } else if size >= MB {
-        format!("{:.1} MB", size as f64 / MB as f64)
-    } else if size >= KB {
-        format!("{:.1} KB", size as f64 / KB as f64)
-    } else {
-        format!("{size} B")
-    }
+    const UNITS: [(u64, &str); 4] = [
+        (1_000_000_000_000, "TB"),
+        (1_000_000_000, "GB"),
+        (1_000_000, "MB"),
+        (1_000, "KB"),
+    ];
+    UNITS.iter().find(|(unit, _)| size >= *unit).map_or_else(
+        || format!("{size} B"),
+        |(unit, label)| format!("{:.1} {label}", size as f64 / *unit as f64),
+    )
 }
 
 fn usage() {
@@ -64,10 +66,13 @@ Options:
 }
 
 /// Turns a command line argument, a path or a `file://` URI, into a path.
+///
+/// Only `scheme://…` is taken for a URI: a file name with a colon, such as
+/// `backup:2024.zip`, also parses as one, with `backup` as its scheme.
 fn arg_path(arg: &str) -> Option<PathBuf> {
     match url::Url::parse(arg) {
         Ok(url) if url.scheme() == "file" => url.to_file_path().ok(),
-        Ok(url) if url.scheme().len() > 1 => {
+        Ok(url) if url.has_authority() => {
             log::warn!("unsupported URI {url}");
             None
         }
@@ -75,11 +80,15 @@ fn arg_path(arg: &str) -> Option<PathBuf> {
     }
 }
 
-/// Runs application with these settings
-#[rustfmt::skip]
-pub fn main() -> Result<(), Box<dyn std::error::Error>> {
-    trash::use_host_data_home();
+/// What the paths on the command line are for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Open,
+    Compress,
+    ExtractHere,
+}
 
+fn init_logging() {
     let log_format = tracing_subscriber::fmt::format()
         .pretty()
         .with_line_number(true)
@@ -95,20 +104,35 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::EnvFilter::from_default_env())
         .with(log_layer)
         .init();
+}
 
+/// Parses the command line and runs the application.
+///
+/// # Errors
+///
+/// Returns the error libcosmic reports if the window could not be created.
+pub fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Changes the environment, so it must run before any other thread starts
+    trash::use_host_data_home();
+
+    init_logging();
     localize::localize();
     folder::clean_cache();
 
-    #[derive(PartialEq)]
-    enum Mode { Open, Compress, ExtractHere }
-    let mut mode = Mode::Open;
+    let mut mode = LaunchMode::Open;
     let mut paths = Vec::new();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
-            "-h" | "--help" => { usage(); return Ok(()); }
-            "-V" | "--version" => { println!("cosmic-archive-utility {}", env!("CARGO_PKG_VERSION")); return Ok(()); }
-            "--compress" => mode = Mode::Compress,
-            "--extract-here" => mode = Mode::ExtractHere,
+            "-h" | "--help" => {
+                usage();
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("cosmic-archive-utility {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--compress" => mode = LaunchMode::Compress,
+            "--extract-here" => mode = LaunchMode::ExtractHere,
             _ => paths.extend(arg_path(&arg)),
         }
     }
@@ -116,10 +140,10 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (config_handler, config) = Config::load();
     let (state_handler, state) = State::load();
 
-    let mut settings = Settings::default();
-    settings = settings.theme(config.app_theme.theme());
-    settings = settings.size(Size::new(1024.0, 720.0));
-    settings = settings.size_limits(Limits::NONE.min_width(360.0).min_height(240.0));
+    let settings = Settings::default()
+        .theme(config.app_theme.theme())
+        .size(Size::new(1024.0, 720.0))
+        .size_limits(Limits::NONE.min_width(360.0).min_height(240.0));
 
     let mut flags = Flags {
         config_handler,
@@ -131,11 +155,47 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         extract_here: Vec::new(),
     };
     match mode {
-        Mode::Open => flags.archives = paths,
-        Mode::Compress => flags.compress = paths,
-        Mode::ExtractHere => flags.extract_here = paths,
+        LaunchMode::Open => flags.archives = paths,
+        LaunchMode::Compress => flags.compress = paths,
+        LaunchMode::ExtractHere => flags.extract_here = paths,
     }
     cosmic::app::run::<App>(settings, flags)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_size_picks_the_largest_unit() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(999), "999 B");
+        assert_eq!(format_size(1_000), "1.0 KB");
+        assert_eq!(format_size(1_500_000), "1.5 MB");
+        assert_eq!(format_size(2_000_000_000_000), "2.0 TB");
+    }
+
+    #[test]
+    fn arg_path_accepts_paths_and_file_uris() {
+        assert_eq!(arg_path("/a b.zip"), Some(PathBuf::from("/a b.zip")));
+        assert_eq!(
+            arg_path("file:///a%20b.zip"),
+            Some(PathBuf::from("/a b.zip"))
+        );
+        assert_eq!(arg_path("https://example.com/x.zip"), None);
+    }
+
+    #[test]
+    fn arg_path_keeps_file_names_with_a_colon() {
+        assert_eq!(
+            arg_path("backup:2024.zip"),
+            Some(PathBuf::from("backup:2024.zip"))
+        );
+        assert_eq!(
+            arg_path("photos/2026-12-06 10:30.7z"),
+            Some(PathBuf::from("photos/2026-12-06 10:30.7z"))
+        );
+    }
 }

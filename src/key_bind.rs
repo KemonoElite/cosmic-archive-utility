@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::HashMap;
+
 use cosmic::iced::keyboard::Key;
 use cosmic::iced::keyboard::key::Named;
 use cosmic::widget::menu::key_bind::{KeyBind, Modifier};
-use std::collections::HashMap;
 
 use crate::app::Action;
 
-//TODO: load from config
+/// The keyboard shortcuts, shown in the menus and handled by the app.
 pub fn key_binds() -> HashMap<KeyBind, Action> {
     let mut key_binds = HashMap::new();
 

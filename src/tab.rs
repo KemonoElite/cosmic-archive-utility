@@ -24,6 +24,7 @@ use crate::folder::{self, FsEntry};
 use crate::sevenzip;
 use crate::{fl, format_size, menu, mime_icon};
 
+/// Default column widths in pixels. Below their sum the list is condensed.
 const NAME_MIN_WIDTH: f32 = 240.0;
 const SIZE_WIDTH: f32 = 110.0;
 const PACKED_WIDTH: f32 = 110.0;
@@ -31,7 +32,10 @@ const MODIFIED_WIDTH: f32 = 160.0;
 
 /// Rows rendered above and below the visible part of the list.
 const OVERSCAN_ROWS: usize = 8;
+/// Rows of cells rendered above and below the visible part of the grid.
+const OVERSCAN_GRID_ROWS: usize = 2;
 
+/// A column of the item list, also what it can be sorted by.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Heading {
     Name,
@@ -54,6 +58,7 @@ pub struct Column {
 }
 
 impl Column {
+    /// Name, size, packed size and modified, in that order.
     pub fn defaults() -> Vec<Self> {
         vec![
             Self {
@@ -108,6 +113,7 @@ pub enum ColumnDragKind {
     Move(Heading),
 }
 
+/// A press on the header that may become a resize or a move.
 #[derive(Clone, Copy, Debug)]
 pub struct ColumnDrag {
     pub kind: ColumnDragKind,
@@ -141,11 +147,15 @@ pub struct Layer {
     pub child_dir: PathBuf,
 }
 
+/// Whether a tab's contents can be shown.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Status {
     Loading,
     Ready,
-    Locked { wrong: bool },
+    /// The archive's names are encrypted; `wrong` when a password was refused.
+    Locked {
+        wrong: bool,
+    },
     Error(String),
 }
 
@@ -172,8 +182,10 @@ pub struct Item {
     pub selected: bool,
 }
 
+/// Input to a tab, from its widgets or forwarded by the app.
 #[derive(Clone, Debug)]
 pub enum Message {
+    /// The left button went down on an item, or on empty space (`None`).
     Click(Option<usize>),
     /// The left button was released over an item.
     ClickRelease(usize),
@@ -212,7 +224,7 @@ pub enum Message {
     /// The pointer moved during a column drag, to this x in the window.
     ColumnDragMove(f32),
     ColumnDragEnd,
-    Surface(cosmic::surface::Action<Message>),
+    Surface(cosmic::surface::Action<Self>),
 }
 
 /// Requests a tab makes of the application.
@@ -241,6 +253,7 @@ pub enum Command {
     Surface(cosmic::surface::Action<Message>),
 }
 
+/// One tab: what it shows, where it is in it, the rows and the selection.
 pub struct Tab {
     pub mode: Mode,
     /// The folder shown in folder mode.
@@ -523,10 +536,7 @@ impl Tab {
             self.temp_dir = None;
             self.cwd.clear();
         }
-        self.title = path.file_name().map_or_else(
-            || path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
+        self.title = folder::display_name(&path);
         self.mode = Mode::Archive;
         self.path = path;
         self.listing = None;
@@ -559,6 +569,7 @@ impl Tab {
         }
     }
 
+    /// Whether the tab shows an archive rather than a folder on disk.
     pub fn is_archive(&self) -> bool {
         self.mode == Mode::Archive
     }
@@ -612,10 +623,12 @@ impl Tab {
         true
     }
 
+    /// Whether the contents are loaded and can be acted on.
     pub fn is_ready(&self) -> bool {
         self.status == Status::Ready && (self.mode == Mode::Folder || self.listing.is_some())
     }
 
+    /// Whether items can be added, renamed and deleted inside the archive.
     pub fn is_writable(&self) -> bool {
         // An inner archive is a private copy, changes to it would be lost
         self.is_archive()
@@ -672,6 +685,7 @@ impl Tab {
         }
     }
 
+    /// Shows an archive listing, or why the archive could not be listed.
     pub fn set_listing(&mut self, result: Result<Arc<Listing>, sevenzip::Error>) {
         match result {
             Ok(listing) => {
@@ -699,6 +713,7 @@ impl Tab {
         }
     }
 
+    /// The selected rows, in display order.
     pub fn selected(&self) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(|item| item.selected)
     }
@@ -707,6 +722,7 @@ impl Tab {
         self.selected().count()
     }
 
+    /// Normalized archive paths of the selected items.
     pub fn selected_paths(&self) -> Vec<String> {
         self.selected().map(|item| item.path.clone()).collect()
     }
@@ -784,18 +800,27 @@ impl Tab {
             .any(|item| self.tree.any_encrypted(&listing.entries, &item.path))
     }
 
+    /// This tab's private folder for extracted files, created on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error if the folder cannot be created.
     pub fn temp_root(&mut self) -> std::io::Result<PathBuf> {
-        if self.temp_dir.is_none() {
-            // Inner archives can be gigabytes: keep them in the cache folder on disk
-            // rather than /tmp, which is often in memory
-            let dir = tempfile::Builder::new()
-                .prefix("open-")
-                .tempdir_in(crate::folder::cache_dir()?)?;
-            self.temp_dir = Some(Arc::new(dir));
-        }
-        Ok(self.temp_dir.as_ref().unwrap().path().to_path_buf())
+        let dir = match &self.temp_dir {
+            Some(dir) => dir,
+            None => {
+                // Inner archives can be gigabytes: keep them in the cache folder on
+                // disk rather than /tmp, which is often in memory
+                let dir = tempfile::Builder::new()
+                    .prefix("open-")
+                    .tempdir_in(folder::cache_dir()?)?;
+                self.temp_dir.insert(Arc::new(dir))
+            }
+        };
+        Ok(dir.path().to_path_buf())
     }
 
+    /// Goes to the archive folder `path`, if it exists.
     pub fn change_dir(&mut self, path: String) {
         if self.tree.is_dir(&path) {
             self.reset_scroll();
@@ -810,6 +835,7 @@ impl Tab {
         }
     }
 
+    /// Filters the rows by `search`, through all folders; empty shows the folder.
     pub fn set_search(&mut self, search: String) {
         if self.search != search {
             self.reset_scroll();
@@ -819,16 +845,17 @@ impl Tab {
         }
     }
 
+    /// Applies the browsing settings, rebuilding or resorting the rows as needed.
     pub fn set_options(&mut self, folders_first: bool, single_click: bool, show_hidden: bool) {
         self.single_click = single_click;
+        let resort = self.folders_first != folders_first;
+        self.folders_first = folders_first;
         if self.show_hidden != show_hidden {
             self.show_hidden = show_hidden;
             self.rebuild_items();
-        } else if self.folders_first != folders_first {
-            self.folders_first = folders_first;
+        } else if resort {
             self.sort_items();
         }
-        self.folders_first = folders_first;
     }
 
     /// Size of the icons in the current view and zoom.
@@ -851,11 +878,11 @@ impl Tab {
             return None;
         }
         if !self.is_archive() {
-            let paths: Vec<PathBuf> = self.selected().filter_map(|i| i.fs_path.clone()).collect();
+            let paths = self.selected_fs_paths();
             return (!paths.is_empty()).then_some(crate::drag::DragSource::Files(paths));
         }
         let listing = self.listing.as_ref()?;
-        if self.needs_password_for_selection() && self.password.is_none() {
+        if self.needs_password_for_selection() {
             // Nothing could be extracted for the drop
             return None;
         }
@@ -1201,6 +1228,7 @@ impl Tab {
         self.scroll_to_item(next).into_iter().collect()
     }
 
+    /// Handles `message`; returns what the app has to do as a result.
     pub fn update(&mut self, message: Message, modifiers: Modifiers) -> Vec<Command> {
         let mut commands = Vec::new();
         match message {
@@ -1286,13 +1314,7 @@ impl Tab {
                 if let Some(input) = self.location_input.take() {
                     let input = input.trim();
                     if !input.is_empty() {
-                        let path = match input.strip_prefix('~') {
-                            Some(rest) => dirs::home_dir()
-                                .unwrap_or_default()
-                                .join(rest.trim_start_matches('/')),
-                            None => PathBuf::from(input),
-                        };
-                        commands.push(Command::Navigate(path));
+                        commands.push(Command::Navigate(folder::expand_home(input)));
                     }
                 }
             }
@@ -1328,7 +1350,7 @@ impl Tab {
                     self.set_folder(self.containing_dir());
                     commands.push(Command::Reload);
                     commands.push(Command::ScrollTo(0.0));
-                } else if !self.cwd.is_empty() {
+                } else {
                     let previous = self.cwd.clone();
                     self.change_dir(parent(&previous).to_string());
                     // Select the folder we came from
@@ -1361,21 +1383,18 @@ impl Tab {
                 if let [index] = selected[..] {
                     commands.extend(self.activate(index));
                 } else {
+                    // Several items: open the files, folders would replace each other
                     for index in selected {
                         let item = &self.items[index];
-                        match &item.fs_path {
+                        let command = match &item.fs_path {
                             Some(path) if item.is_archive => {
-                                commands.push(Command::OpenArchiveTab(path.clone()));
+                                Some(Command::OpenArchiveTab(path.clone()))
                             }
-                            Some(path) if !item.is_dir => {
-                                commands.push(Command::OpenFile(path.clone()));
-                            }
-                            Some(_) => {}
-                            None if !item.is_dir => {
-                                commands.push(Command::OpenEntry(item.path.clone()));
-                            }
-                            None => {}
-                        }
+                            Some(path) if !item.is_dir => Some(Command::OpenFile(path.clone())),
+                            None if !item.is_dir => Some(Command::OpenEntry(item.path.clone())),
+                            _ => None,
+                        };
+                        commands.extend(command);
                     }
                 }
             }
@@ -1982,9 +2001,8 @@ impl Tab {
         let height = height.max(size.height);
         let max_offset = (rows as f32 * row_pitch + spacing - height).max(0.0);
         let offset = offset.clamp(0.0, max_offset);
-        let overscan = 2;
-        let first = ((offset / row_pitch) as usize).saturating_sub(overscan);
-        let last = (((offset + height) / row_pitch) as usize + 1 + overscan).min(rows);
+        let first = ((offset / row_pitch) as usize).saturating_sub(OVERSCAN_GRID_ROWS);
+        let last = (((offset + height) / row_pitch) as usize + 1 + OVERSCAN_GRID_ROWS).min(rows);
         let first = first.min(last);
 
         let mut column = widget::column::with_capacity(last - first + 2)
@@ -2175,6 +2193,7 @@ impl Tab {
         widget::container(content).center(Length::Fill).into()
     }
 
+    /// The location bar, an unlock bar when files are encrypted, and the items.
     pub fn view<'a>(&'a self, key_binds: &'a HashMap<KeyBind, Action>) -> Element<'a, Message> {
         if !self.is_ready() {
             return widget::column::with_children([self.location_view(), self.status_view()])
@@ -2333,8 +2352,8 @@ fn button_appearance(
     appearance
 }
 
+/// The look of an item: accent when selected, highlighted when hovered.
 fn button_style(selected: bool, hovered: bool) -> theme::Button {
-    //TODO: move to libcosmic?
     theme::Button::Custom {
         active: Box::new(move |focused, theme| {
             button_appearance(theme, selected, hovered, focused)

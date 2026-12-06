@@ -19,6 +19,47 @@ pub struct FsEntry {
     pub children: Option<usize>,
 }
 
+/// The last component of `path` as text, or `""` when it has none (`/`, `..`).
+pub fn file_name_lossy(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The last component of `path`, or the whole path when it has none, for labels.
+pub fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// A typed path: a leading `~` stands for the home folder.
+pub fn expand_home(text: &str) -> PathBuf {
+    match text.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => dirs::home_dir().map_or_else(
+            || PathBuf::from(text),
+            |home| home.join(rest.trim_start_matches('/')),
+        ),
+        _ => PathBuf::from(text),
+    }
+}
+
+/// A folder typed in a dialog: `~` is the home folder and a relative path is taken
+/// from `base`. `None` when nothing was typed.
+pub fn resolve_typed_folder(text: &str, base: &Path) -> Option<PathBuf> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(base.join(expand_home(text)))
+}
+
+/// The folder that holds `path`, or `/` for the root itself.
+pub fn parent_dir(path: &Path) -> &Path {
+    path.parent().unwrap_or_else(|| Path::new("/"))
+}
+
 /// Formats a file time in the local time zone, like 7-Zip lists them.
 pub fn format_time(time: SystemTime) -> Option<String> {
     let timestamp = jiff::Timestamp::try_from(time).ok()?;
@@ -27,6 +68,10 @@ pub fn format_time(time: SystemTime) -> Option<String> {
 }
 
 /// Lists a folder. Symbolic links are followed, so a link to a folder browses like one.
+///
+/// # Errors
+///
+/// Returns the folder and the reason when it cannot be read.
 pub fn scan(dir: &Path) -> Result<Vec<FsEntry>, String> {
     let read_dir = fs::read_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     let mut entries = Vec::new();
@@ -61,6 +106,10 @@ pub fn scan(dir: &Path) -> Result<Vec<FsEntry>, String> {
 }
 
 /// Private folder for files extracted so they can be opened, such as inner archives.
+///
+/// # Errors
+///
+/// Returns the I/O error if the folder cannot be created.
 pub fn cache_dir() -> std::io::Result<PathBuf> {
     let dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -255,6 +304,38 @@ mod tests {
         assert!(!is_archive_name("notes.txt"));
         assert!(is_tarball_name("a.tar.xz"));
         assert!(!is_tarball_name("a.xz"));
+    }
+
+    #[test]
+    fn expands_home_only_as_a_whole_component() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("~/x"), home.join("x"));
+        assert_eq!(expand_home("~x"), PathBuf::from("~x"));
+        assert_eq!(expand_home("/tmp"), PathBuf::from("/tmp"));
+    }
+
+    #[test]
+    fn typed_folders_are_relative_to_the_base() {
+        let base = Path::new("/home/me/Downloads");
+        assert_eq!(
+            resolve_typed_folder(" pieces ", base),
+            Some(base.join("pieces"))
+        );
+        assert_eq!(
+            resolve_typed_folder("/tmp/out", base),
+            Some(PathBuf::from("/tmp/out"))
+        );
+        assert_eq!(resolve_typed_folder("   ", base), None);
+    }
+
+    #[test]
+    fn names_of_paths() {
+        assert_eq!(file_name_lossy(Path::new("/a/b.zip")), "b.zip");
+        assert_eq!(file_name_lossy(Path::new("/")), "");
+        assert_eq!(display_name(Path::new("/")), "/");
     }
 
     #[test]

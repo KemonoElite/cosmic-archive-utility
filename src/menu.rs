@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+//! The menu bar and the right-click menu of the item list.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::LazyLock;
+
 use cosmic::app::Core;
 use cosmic::widget::menu::action::MenuAction;
 use cosmic::widget::menu::key_bind::KeyBind;
 use cosmic::widget::menu::{self, ItemHeight, ItemWidth};
 use cosmic::widget::responsive_menu_bar;
 use cosmic::{Element, theme};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::LazyLock;
 
 use crate::app::{Action, Message};
 use crate::checksum::HashMethod;
@@ -19,11 +22,12 @@ use crate::tab::{self, Heading, Tab};
 static MENU_ID: LazyLock<cosmic::widget::Id> =
     LazyLock::new(|| cosmic::widget::Id::new("responsive-menu"));
 
-const fn menu_button_optional(
+/// A menu entry that is greyed out unless `enabled`.
+pub const fn menu_button_optional<A: MenuAction>(
     label: String,
-    action: Action,
+    action: A,
     enabled: bool,
-) -> menu::Item<Action, String> {
+) -> menu::Item<A, String> {
     if enabled {
         menu::Item::Button(label, None, action)
     } else {
@@ -131,11 +135,7 @@ pub fn context_menu(
 ) -> Vec<menu::Tree<tab::Message>> {
     let item = |label: String, action: Action| menu::Item::Button(label, None, TabAction(action));
     let item_optional = |label: String, action: Action, enabled: bool| {
-        if enabled {
-            menu::Item::Button(label, None, TabAction(action))
-        } else {
-            menu::Item::ButtonDisabled(label, None, TabAction(action))
-        }
+        menu_button_optional(label, TabAction(action), enabled)
     };
 
     let selected = tab.selected_count();
@@ -189,6 +189,7 @@ pub fn context_menu(
     menu::items(&key_binds, children)
 }
 
+/// The menu bar, with entries enabled for what the active tab shows.
 pub fn menu_bar<'a>(
     core: &Core,
     tab_opt: Option<&Tab>,
@@ -229,11 +230,11 @@ pub fn menu_bar<'a>(
                 .iter()
                 .enumerate()
                 .map(|(i, path)| {
-                    let name = path.file_name().map_or_else(
-                        || path.display().to_string(),
-                        |n| n.to_string_lossy().into_owned(),
-                    );
-                    menu::Item::Button(name, None, Action::OpenRecent(i))
+                    menu::Item::Button(
+                        crate::folder::display_name(path),
+                        None,
+                        Action::OpenRecent(i),
+                    )
                 })
                 .chain([
                     menu::Item::Divider,

@@ -40,6 +40,7 @@ pub struct Info {
     pub compressed_tarball: Option<String>,
 }
 
+/// Everything `7zz l -slt` reported about an archive.
 #[derive(Clone, Debug, Default)]
 pub struct Listing {
     pub info: Info,
@@ -57,6 +58,7 @@ impl Listing {
             )
     }
 
+    /// Whether this is a tar inside a compression stream, read through a pipe.
     pub fn is_tarball(&self) -> bool {
         self.info.compressed_tarball.is_some()
     }
@@ -66,6 +68,7 @@ impl Listing {
         matches!(self.info.kind.to_ascii_lowercase().as_str(), "7z" | "zip")
     }
 
+    /// The format as shown to the user: `zip`, or `tar (gzip)` for a compressed tarball.
     pub fn display_kind(&self) -> String {
         match &self.info.compressed_tarball {
             Some(outer) => format!("tar ({outer})"),
@@ -80,8 +83,7 @@ pub fn normalize_path(raw: &str) -> String {
     while let Some(rest) = path.strip_prefix("./") {
         path = rest.to_string();
     }
-    let path = path.trim_start_matches('/').trim_end_matches('/');
-    // Collapse duplicate separators
+    let path = path.trim_matches('/');
     let mut out = String::with_capacity(path.len());
     for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
         if !out.is_empty() {
@@ -92,6 +94,7 @@ pub fn normalize_path(raw: &str) -> String {
     out
 }
 
+/// Joins a normalized archive folder and a name; the root folder is `""`.
 pub fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
@@ -100,10 +103,12 @@ pub fn join(dir: &str, name: &str) -> String {
     }
 }
 
+/// The folder of a normalized archive path, `""` for the root.
 pub fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
+/// The last component of a normalized archive path.
 pub fn file_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
@@ -128,6 +133,7 @@ pub struct ArchiveTree {
 }
 
 impl ArchiveTree {
+    /// Builds the tree of `entries`, the entries of a [`Listing`].
     pub fn new(entries: &[Entry]) -> Self {
         let mut tree = Self::default();
         tree.dirs.insert(String::new(), DirNode::default());
@@ -139,10 +145,9 @@ impl ArchiveTree {
             if entry.is_dir {
                 tree.ensure_dir(&entry.path).entry = Some(i);
             } else {
-                let parent_path = parent(&entry.path).to_string();
-                tree.ensure_dir(&parent_path).files.push(i);
+                let mut dir = parent(&entry.path);
+                tree.ensure_dir(dir).files.push(i);
                 // Account the file in every ancestor
-                let mut dir = parent_path.as_str();
                 loop {
                     if let Some(node) = tree.dirs.get_mut(dir) {
                         node.size += entry.size;
@@ -159,22 +164,22 @@ impl ArchiveTree {
         tree
     }
 
+    /// The node of the folder `path`, created with its missing ancestors.
     fn ensure_dir(&mut self, path: &str) -> &mut DirNode {
-        if !self.dirs.contains_key(path) {
-            self.dirs.insert(path.to_string(), DirNode::default());
-            if !path.is_empty() {
-                let parent_path = parent(path).to_string();
-                let name = file_name(path).to_string();
-                self.ensure_dir(&parent_path).subdirs.insert(name);
-            }
+        if !path.is_empty() && !self.dirs.contains_key(path) {
+            self.ensure_dir(parent(path))
+                .subdirs
+                .insert(file_name(path).to_string());
         }
-        self.dirs.get_mut(path).unwrap()
+        self.dirs.entry(path.to_string()).or_default()
     }
 
+    /// The folder at the normalized `path`; `""` is the root.
     pub fn get(&self, path: &str) -> Option<&DirNode> {
         self.dirs.get(path)
     }
 
+    /// Whether `path` is a folder, stored in the archive or implied by its contents.
     pub fn is_dir(&self, path: &str) -> bool {
         self.dirs.contains_key(path)
     }
@@ -192,7 +197,6 @@ impl ArchiveTree {
     /// only implies has no item of its own, so its descendants are listed one by one.
     pub fn command_paths(&self, entries: &[Entry], path: &str) -> Vec<String> {
         let Some(node) = self.dirs.get(path) else {
-            // A file
             return entries
                 .iter()
                 .filter(|e| e.path == path)
@@ -215,16 +219,19 @@ impl ArchiveTree {
     /// Rename pairs for 7-Zip's `rn` command that move `from` to `to`.
     pub fn rename_pairs(&self, entries: &[Entry], from: &str, to: &str) -> Vec<(String, String)> {
         match self.dirs.get(from) {
-            Some(node) if node.entry.is_some() => {
+            Some(DirNode { entry: Some(i), .. }) => {
                 // 7-Zip renames the children of a stored folder along with it
-                let raw = &entries[node.entry.unwrap()].raw_path;
+                let raw = &entries[*i].raw_path;
                 vec![(raw.clone(), rename_raw(raw, from, to))]
             }
-            Some(_) => entries
-                .iter()
-                .filter(|e| e.path.starts_with(&format!("{from}/")))
-                .map(|e| (e.raw_path.clone(), rename_raw(&e.raw_path, from, to)))
-                .collect(),
+            Some(_) => {
+                let prefix = format!("{from}/");
+                entries
+                    .iter()
+                    .filter(|e| e.path.starts_with(&prefix))
+                    .map(|e| (e.raw_path.clone(), rename_raw(&e.raw_path, from, to)))
+                    .collect()
+            }
             None => entries
                 .iter()
                 .filter(|e| e.path == from)
@@ -250,6 +257,8 @@ fn rename_raw(raw: &str, from: &str, to: &str) -> String {
 }
 
 /// Formats Archive Utility can create.
+///
+/// `AsRef<str>` gives the extension, which is how the format dropdowns label it.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ArchiveFormat {
     SevenZip,
@@ -262,6 +271,7 @@ pub enum ArchiveFormat {
 }
 
 impl ArchiveFormat {
+    /// Every format, in the order the format dropdowns list them.
     pub const ALL: [Self; 6] = [
         Self::Zip,
         Self::SevenZip,
@@ -271,6 +281,7 @@ impl ArchiveFormat {
         Self::Tar,
     ];
 
+    /// The file extension, with its leading dot.
     pub const fn extension(self) -> &'static str {
         match self {
             Self::SevenZip => ".7z",
@@ -299,14 +310,17 @@ impl ArchiveFormat {
         matches!(self, Self::TarGz | Self::TarXz | Self::TarBz2)
     }
 
+    /// Whether contents can be encrypted with a password.
     pub const fn supports_password(self) -> bool {
         matches!(self, Self::SevenZip | Self::Zip)
     }
 
+    /// Whether file names can be encrypted too (`-mhe`).
     pub const fn supports_encrypted_names(self) -> bool {
         matches!(self, Self::SevenZip)
     }
 
+    /// Whether a compression level applies; a plain tar does not compress.
     pub const fn supports_level(self) -> bool {
         !matches!(self, Self::Tar)
     }
@@ -318,6 +332,7 @@ impl AsRef<str> for ArchiveFormat {
     }
 }
 
+/// The compression levels 7-Zip's Add to Archive dialog offers.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum CompressionLevel {
     Store,
@@ -330,6 +345,7 @@ pub enum CompressionLevel {
 }
 
 impl CompressionLevel {
+    /// Every level, fastest to smallest.
     pub const ALL: [Self; 6] = [
         Self::Store,
         Self::Fastest,
@@ -351,6 +367,7 @@ impl CompressionLevel {
         }
     }
 
+    /// The localized name.
     pub fn label(self) -> String {
         match self {
             Self::Store => fl!("level-store"),
@@ -409,10 +426,7 @@ const STEM_SUFFIXES: &[&str] = &[
 
 /// The name of an archive without its extensions, used for extraction folders.
 pub fn archive_stem(path: &Path) -> String {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = crate::folder::file_name_lossy(path);
     let mut stem = name.as_str();
 
     // Volume suffixes: .001, .part1 ...
@@ -449,22 +463,20 @@ pub fn unique_path(path: &Path) -> PathBuf {
         return path.to_path_buf();
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let file_name = crate::folder::file_name_lossy(path);
     let (base, ext) = if path.is_dir() {
         (file_name.as_str(), "")
     } else {
         split_extension(&file_name)
     };
-    for i in 1.. {
+    let mut i: u64 = 1;
+    loop {
         let candidate = parent.join(format!("{base} ({i}){ext}"));
         if candidate.symlink_metadata().is_err() {
             return candidate;
         }
+        i += 1;
     }
-    unreachable!()
 }
 
 /// Splits `photo.tar.gz` into (`photo`, `.tar.gz`) and `notes.txt` into (`notes`, `.txt`).

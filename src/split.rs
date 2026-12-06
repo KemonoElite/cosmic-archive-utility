@@ -83,16 +83,21 @@ pub fn parts(first: &Path) -> Vec<PathBuf> {
 
 /// Cuts `source` into pieces of `volume_size` bytes in `dest_dir`. Returns the first.
 /// Cancelling or failing removes the pieces written so far.
+///
+/// # Errors
+///
+/// [`Error::Failed`] when a piece already exists or `source` shrank while being
+/// read, [`Error::Cancelled`], or [`Error::Io`].
 pub async fn split(
     source: &Path,
     dest_dir: &Path,
     volume_size: u64,
     controller: &Controller,
 ) -> Result<PathBuf, Error> {
-    let name = source
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| Error::Failed(source.display().to_string()))?;
+    let name = crate::folder::file_name_lossy(source);
+    if name.is_empty() {
+        return Err(Error::Failed(source.display().to_string()));
+    }
     let total = fs::metadata(source).await?.len();
     let count = total.div_ceil(volume_size).max(1) as usize;
     // Never overwrite pieces of an earlier split
@@ -153,6 +158,11 @@ pub async fn split(
 
 /// Joins the pieces that start with `first` into one file in `dest_dir`, named as
 /// before the split (or with a number added if that name is taken). Returns it.
+///
+/// # Errors
+///
+/// [`Error::Failed`] when `first` is not a `.001` piece, [`Error::Cancelled`], or
+/// [`Error::Io`]. Nothing is left in `dest_dir` on failure.
 pub async fn combine(
     first: &Path,
     dest_dir: &Path,
@@ -175,7 +185,7 @@ pub async fn combine(
     let temp = tempfile::Builder::new()
         .prefix(".archive-utility-combine-")
         .tempfile_in(dest_dir)?;
-    let result = async {
+    async {
         let mut output = File::from_std(temp.reopen()?);
         let mut buffer = vec![0; BUFFER_SIZE];
         let mut done = 0u64;
@@ -197,10 +207,9 @@ pub async fn combine(
         }
         output.flush().await?;
         output.sync_all().await?;
-        Ok(())
+        Ok::<(), Error>(())
     }
-    .await;
-    result?;
+    .await?;
 
     // The temporary file is private; the result gets the pieces' permissions
     let permissions = fs::metadata(first).await?.permissions();

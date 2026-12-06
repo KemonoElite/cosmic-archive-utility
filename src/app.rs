@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+//! The application: tabs, dialogs, the side panel and the operations running in the
+//! background.
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +28,7 @@ use crate::benchmark;
 use crate::checksum::{self, HashMethod};
 use crate::config::{AppTheme, Config, ExtractLayout, Favorite, OverwriteMode, State, View};
 use crate::dnd::DroppedFiles;
-use crate::folder::{self, FsEntry};
+use crate::folder::{self, FsEntry, display_name, file_name_lossy};
 use crate::key_bind::key_binds;
 use crate::operation::{OpenTarget, Operation, Outcome};
 use crate::sevenzip::{self, Controller};
@@ -47,6 +50,7 @@ pub struct Flags {
     pub extract_here: Vec<PathBuf>,
 }
 
+/// Something the user asked for from a menu, a shortcut or a button.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     About,
@@ -167,6 +171,7 @@ pub struct ChecksumResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FavoriteIndex(usize);
 
+/// What the side panel shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContextPage {
     Benchmark,
@@ -188,6 +193,7 @@ pub enum Chooser {
     DialogFolder,
 }
 
+/// The values of the New Archive dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewArchive {
     pub sources: Vec<PathBuf>,
@@ -206,17 +212,15 @@ impl NewArchive {
             .join(format!("{}{}", self.name.trim(), self.format.extension()))
     }
 
-    /// A problem with the current values, if any.
+    /// A problem with the current values, if any. An empty message disables the
+    /// Create button without explaining, for values not filled in yet.
     fn problem(&self) -> Option<String> {
         let name = self.name.trim();
         if name.is_empty() {
             return Some(String::new());
         }
-        if name == "." || name == ".." {
-            return Some(fl!("name-invalid", filename = name));
-        }
-        if name.contains('/') {
-            return Some(fl!("name-no-slashes"));
+        if let Some(problem) = invalid_name(name) {
+            return Some(problem);
         }
         if self.output().exists() {
             return Some(fl!("file-already-exists"));
@@ -228,14 +232,17 @@ impl NewArchive {
     }
 }
 
+/// A modal dialog. Several can be queued; the first one is shown.
 #[derive(Clone, Debug)]
 pub enum DialogPage {
     NewArchive(NewArchive),
+    /// A new name for an item inside an archive.
     Rename {
         entity: Entity,
         from: String,
         name: String,
     },
+    /// Confirms deleting items from an archive, which cannot be undone.
     Delete {
         entity: Entity,
         paths: Vec<String>,
@@ -259,6 +266,7 @@ pub enum DialogPage {
         /// Whole archives are extracted, so the folder layout applies.
         whole: bool,
     },
+    /// Asks for the password an operation needs, then runs it again.
     Password {
         operation: Box<Operation>,
         password: String,
@@ -292,6 +300,7 @@ pub enum DialogPage {
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    /// An action on a tab, or the active tab when `None`.
     Action(Option<Entity>, Action),
     AppTheme(AppTheme),
     Chosen(Chooser, Vec<PathBuf>),
@@ -394,6 +403,7 @@ pub struct App {
     level_labels: Vec<String>,
 }
 
+/// Sets a config field and saves it, or only sets it when the config cannot be saved.
 macro_rules! config_set {
     ($app:expr, $name:ident, $value:expr) => {
         match &$app.config_handler {
@@ -509,17 +519,51 @@ fn display_path(path: &Path) -> String {
     }
 }
 
-/// The file name of a path, for checking its extension.
-fn tab_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 /// Opens a file or folder with its default application.
 fn open_path(path: &Path) {
     if let Err(err) = open::that_detached(path) {
         log::warn!("failed to open {}: {err}", path.display());
+    }
+}
+
+/// Scrolls the list or grid with `id` so `y` is at its top.
+fn scroll_to(id: widget::Id, y: f32) -> Task<Message> {
+    scrollable::scroll_to(
+        id,
+        AbsoluteOffset {
+            x: None,
+            y: Some(y),
+        },
+    )
+}
+
+/// Runs file system work that blocks, such as moving to the Trash, off the UI thread.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|err| Err(err.to_string()))
+}
+
+/// Sends `page` with one change applied, for the inputs of a dialog. It borrows the
+/// page, so it is `Copy` and every input of the dialog can use it.
+fn dialog_updater(page: &DialogPage) -> impl Fn(&dyn Fn(&mut DialogPage)) -> Message + Copy + '_ {
+    move |change| {
+        let mut page = page.clone();
+        change(&mut page);
+        Message::DialogUpdate(page)
+    }
+}
+
+/// Why `name` cannot be the name of a new file or folder, if it cannot.
+fn invalid_name(name: &str) -> Option<String> {
+    if name == "." || name == ".." {
+        Some(fl!("name-invalid", filename = name))
+    } else if name.contains('/') {
+        Some(fl!("name-no-slashes"))
+    } else {
+        None
     }
 }
 
@@ -532,10 +576,7 @@ impl App {
     /// Asks for a new name for a file or folder on disk. The name is selected
     /// without its extension, so typing keeps ".pdf", as in COSMIC Files.
     fn rename_file(&mut self, path: PathBuf) -> Task<Message> {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = file_name_lossy(&path);
         let stem_chars = if path.is_dir() {
             name.chars().count()
         } else {
@@ -674,7 +715,6 @@ impl App {
         }
     }
 
-    /// Highlights the place in the sidebar that the active tab is browsing.
     /// Rebuilds the sidebar after its favorites changed.
     fn rebuild_places(&mut self) {
         self.nav_model = places_model(&self.config.favorites);
@@ -698,6 +738,7 @@ impl App {
         self.rebuild_places();
     }
 
+    /// Highlights the place in the sidebar that the active tab is browsing.
     fn sync_nav(&mut self) {
         let dir = self
             .tab_model
@@ -736,7 +777,7 @@ impl App {
         };
         if target.is_dir() {
             tab.set_folder(target);
-        } else if inner.is_empty() && !folder::is_archive_name(&tab_name(&target)) {
+        } else if inner.is_empty() && !folder::is_archive_name(&file_name_lossy(&target)) {
             // An ordinary file: show it in its folder
             tab.select_after_load = Some(target.clone());
             tab.set_folder(
@@ -828,9 +869,7 @@ impl App {
             let dir = tab.dir.clone();
             return cosmic::task::future(async move {
                 let scan_dir = dir.clone();
-                let result = tokio::task::spawn_blocking(move || folder::scan(&scan_dir))
-                    .await
-                    .unwrap_or_else(|err| Err(err.to_string()));
+                let result = blocking(move || folder::scan(&scan_dir)).await;
                 Message::Scanned(entity, dir, result)
             });
         }
@@ -946,7 +985,7 @@ impl App {
             let tasks: Vec<_> = archives
                 .into_iter()
                 .map(|archive| {
-                    let tarball = folder::is_tarball_name(&tab_name(&archive));
+                    let tarball = folder::is_tarball_name(&file_name_lossy(&archive));
                     self.operation(Operation::Extract {
                         archive,
                         password: None,
@@ -1029,25 +1068,13 @@ impl App {
         cosmic::iced::exit()
     }
 
-    /// Turns the typed extraction folder into a path: `~` is the home folder and a
-    /// relative path is taken from the folder the archive is in.
+    /// Turns the typed extraction folder into a path; a relative path is taken from
+    /// the folder the archive is in.
     fn resolve_destination(&self, entity: Entity, dest: &str) -> Option<PathBuf> {
-        let dest = dest.trim();
-        if dest.is_empty() {
-            return None;
-        }
-        let path = match dest.strip_prefix('~') {
-            Some(rest) => dirs::home_dir()?.join(rest.trim_start_matches('/')),
-            None => PathBuf::from(dest),
-        };
-        if path.is_absolute() {
-            return Some(path);
-        }
         let base = self.tab_model.data::<Tab>(entity)?.containing_dir();
-        Some(base.join(path))
+        folder::resolve_typed_folder(dest, &base)
     }
 
-    /// Scrolls a tab's list back to the top.
     /// Applies the theme with the icon theme and fonts from COSMIC Settings, then
     /// looks the file icons up again in the (maybe new) icon theme.
     fn apply_toolkit(&self) -> Task<Message> {
@@ -1062,28 +1089,22 @@ impl App {
             return Task::none();
         };
         match tab.scroll_to_selection() {
-            tab::Command::ScrollTo(y) => scrollable::scroll_to(
-                tab.scrollable_id.clone(),
-                AbsoluteOffset {
-                    x: None,
-                    y: Some(y),
-                },
-            ),
+            tab::Command::ScrollTo(y) => scroll_to(tab.scrollable_id.clone(), y),
             _ => Task::none(),
         }
     }
 
+    /// Scrolls a tab's list back to the top.
     fn scroll_top(&self, entity: Entity) -> Task<Message> {
-        match self.tab_model.data::<Tab>(entity) {
-            Some(tab) => scrollable::scroll_to(
-                tab.scrollable_id.clone(),
-                AbsoluteOffset {
-                    x: None,
-                    y: Some(0.0),
-                },
-            ),
-            None => Task::none(),
-        }
+        self.tab_model
+            .data::<Tab>(entity)
+            .map_or_else(Task::none, |tab| scroll_to(tab.scrollable_id.clone(), 0.0))
+    }
+
+    /// Whether the app was started to work unattended (`--extract-here`) and has
+    /// nothing left to do or to ask.
+    fn finished_unattended(&self) -> bool {
+        self.exit_when_idle && self.pending.is_empty() && self.dialog_pages.is_empty()
     }
 
     /// Checks a password typed in the unlock bar on the smallest encrypted file.
@@ -1182,18 +1203,17 @@ impl App {
             })
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
+        // One item gives its name, several the name of the folder they are in
         let name = match &sources[..] {
             [single] => single
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            _ => fl!("untitled-archive"),
-        };
-        let name = if sources.len() > 1 {
-            dest.file_name()
-                .map_or(name.clone(), |n| n.to_string_lossy().into_owned())
-        } else {
-            name
+            [] => fl!("untitled-archive"),
+            _ => dest.file_name().map_or_else(
+                || fl!("untitled-archive"),
+                |n| n.to_string_lossy().into_owned(),
+            ),
         };
         self.push_dialog(DialogPage::NewArchive(NewArchive {
             sources,
@@ -1338,11 +1358,7 @@ impl App {
                     let since = crate::trash::now();
                     return cosmic::task::future(async move {
                         let moved = paths.clone();
-                        let result = tokio::task::spawn_blocking(move || {
-                            crate::trash::move_to_trash(&moved)
-                        })
-                        .await
-                        .unwrap_or_else(|err| Err(err.to_string()));
+                        let result = blocking(move || crate::trash::move_to_trash(&moved)).await;
                         Message::Trashed(paths, since, result)
                     });
                 }
@@ -1387,7 +1403,7 @@ impl App {
                     } else {
                         let archives = tab.selected_archives();
                         let title = match &archives[..] {
-                            [archive] => fl!("extract-title", name = tab_name(archive)),
+                            [archive] => fl!("extract-title", name = file_name_lossy(archive)),
                             _ => fl!("extract-archives-title", items = archives.len()),
                         };
                         (title, true)
@@ -1457,7 +1473,6 @@ impl App {
             Action::Quit => return self.exit(),
             Action::Reload => return self.load_tab(entity),
             Action::Rename => {
-                // A file or folder on disk
                 if let Some((_, tab)) = self.tab(Some(entity))
                     && !tab.is_archive()
                 {
@@ -1566,7 +1581,6 @@ impl App {
                 return self.open_folder(home);
             }
             Action::OpenAsArchive => {
-                // A file inside the open archive
                 if let Some((_, tab)) = self.tab(Some(entity))
                     && tab.is_archive()
                     && let [item] = &tab.selected().collect::<Vec<_>>()[..]
@@ -1668,7 +1682,7 @@ impl App {
         for command in commands {
             match command {
                 tab::Command::Action(action) => {
-                    tasks.push(self.handle_action(Some(entity), action))
+                    tasks.push(self.handle_action(Some(entity), action));
                 }
                 tab::Command::OpenEntry(path) => tasks.push(self.open_entry(entity, &path)),
                 tab::Command::SaveColumns(columns) => {
@@ -1687,13 +1701,7 @@ impl App {
                     tasks.push(widget::text_input::focus(location_id.clone()));
                     tasks.push(widget::text_input::select_all(location_id.clone()));
                 }
-                tab::Command::ScrollTo(y) => tasks.push(scrollable::scroll_to(
-                    scrollable_id.clone(),
-                    AbsoluteOffset {
-                        x: None,
-                        y: Some(y),
-                    },
-                )),
+                tab::Command::ScrollTo(y) => tasks.push(scroll_to(scrollable_id.clone(), y)),
                 tab::Command::Surface(action) => {
                     // re-type the tab's surface action the way its messages are re-typed
                     let action =
@@ -1776,15 +1784,8 @@ impl App {
                     }
                     Operation::Checksum { method, names, .. } => {
                         if let Some(report) = outcome.checksums {
-                            let title = match &names[..] {
-                                [name] => name.file_name().map_or_else(
-                                    || name.display().to_string(),
-                                    |n| n.to_string_lossy().into_owned(),
-                                ),
-                                names => fl!("items", items = names.len()),
-                            };
                             self.checksums = Some(ChecksumResult {
-                                title,
+                                title: crate::operation::checksum_subject(names),
                                 method: *method,
                                 report,
                             });
@@ -1810,7 +1811,7 @@ impl App {
             Err(sevenzip::Error::PasswordRequired | sevenzip::Error::WrongPassword)
                 if !matches!(operation, Operation::Create { .. }) =>
             {
-                let wrong = operation_has_password(&operation);
+                let wrong = operation.has_password();
                 tasks.push(self.push_dialog(DialogPage::Password {
                     operation: Box::new(operation),
                     password: String::new(),
@@ -1830,7 +1831,7 @@ impl App {
             }
         }
 
-        if self.exit_when_idle && self.pending.is_empty() && self.dialog_pages.is_empty() {
+        if self.finished_unattended() {
             return self.exit();
         }
         Task::batch(tasks)
@@ -1878,10 +1879,7 @@ impl App {
         if !self.state.recent_archives.is_empty() {
             let mut list = widget::list_column();
             for (i, path) in self.state.recent_archives.iter().enumerate() {
-                let name = path.file_name().map_or_else(
-                    || path.display().to_string(),
-                    |n| n.to_string_lossy().into_owned(),
-                );
+                let name = display_name(path);
                 let location = path
                     .parent()
                     .map(|p| p.display().to_string())
@@ -2672,6 +2670,553 @@ impl App {
         .into()
     }
 
+    /// Carries out what the dialog `page` was confirmed for.
+    fn dialog_complete(&mut self, page: DialogPage) -> Task<Message> {
+        match page {
+            DialogPage::NewArchive(page) => {
+                if page.problem().is_none() {
+                    let password = Some(page.password.clone())
+                        .filter(|p| !p.is_empty() && page.format.supports_password());
+                    let operation = Operation::Create {
+                        output: page.output(),
+                        sources: page.sources,
+                        format: page.format,
+                        level: page.level,
+                        password,
+                        encrypt_names: page.encrypt_names,
+                    };
+                    return self.operation(operation);
+                }
+            }
+            DialogPage::Rename { entity, from, name } => {
+                if let Some(tab) = self.tab_model.data::<Tab>(entity)
+                    && let Some(listing) = &tab.listing
+                {
+                    let to = join(parent(&from), name.trim());
+                    let pairs = tab.tree.rename_pairs(&listing.entries, &from, &to);
+                    if !pairs.is_empty() {
+                        let operation = Operation::Rename {
+                            archive: tab.path.clone(),
+                            password: tab.password.clone(),
+                            pairs,
+                        };
+                        return self.operation(operation);
+                    }
+                }
+            }
+            DialogPage::DeleteFiles { paths } => {
+                let count = paths.len();
+                return cosmic::task::future(async move {
+                    let result = blocking(move || crate::trash::delete_permanently(&paths)).await;
+                    Message::DeletedPermanently(count, result)
+                });
+            }
+            DialogPage::Delete { entity, .. } => {
+                if let Some(tab) = self.tab_model.data::<Tab>(entity) {
+                    let entries = tab.selected_command_paths();
+                    if !entries.is_empty() {
+                        let operation = Operation::Delete {
+                            archive: tab.path.clone(),
+                            password: tab.password.clone(),
+                            entries,
+                        };
+                        return self.operation(operation);
+                    }
+                }
+            }
+            DialogPage::Password {
+                operation,
+                password,
+                ..
+            } => {
+                if !password.is_empty() {
+                    // Remember the password for every tab showing this archive
+                    let archive = operation.archive().to_path_buf();
+                    let entities: Vec<Entity> = self.tab_model.iter().collect();
+                    for entity in entities {
+                        if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
+                            && tab.path == archive
+                        {
+                            tab.password = Some(password.clone());
+                        }
+                    }
+                    return self.operation(operation.with_password(password));
+                }
+            }
+            DialogPage::Extract {
+                entity,
+                dest,
+                layout,
+                overwrite,
+                ..
+            } => {
+                if let Some(dest) = self.resolve_destination(entity, &dest) {
+                    return self.extract_with(entity, dest, layout, overwrite);
+                }
+            }
+            DialogPage::Split {
+                source, dest, size, ..
+            } => {
+                if let Some(volume_size) = crate::split::parse_size(&size)
+                    && let Some(dest_dir) =
+                        folder::resolve_typed_folder(&dest, folder::parent_dir(&source))
+                {
+                    return self.operation(Operation::Split {
+                        source,
+                        dest_dir,
+                        volume_size,
+                    });
+                }
+            }
+            DialogPage::DeleteTemp { paths, .. } => {
+                let count = paths.len() as u64;
+                let mut failed = 0u64;
+                for path in &paths {
+                    let removed = if path.is_dir() {
+                        std::fs::remove_dir_all(path)
+                    } else {
+                        std::fs::remove_file(path)
+                    };
+                    if removed.is_err() {
+                        failed += 1;
+                    }
+                }
+                return self.toast(widget::Toast::new(if failed == 0 {
+                    fl!("temp-files-deleted", items = count)
+                } else {
+                    fl!("temp-files-failed", items = failed)
+                }));
+            }
+            DialogPage::RenameFile { path, name } => {
+                let to = path.with_file_name(name.trim());
+                if to.symlink_metadata().is_ok() {
+                    return self.error_dialog(fl!("item-already-exists"));
+                }
+                if let Err(err) = std::fs::rename(&path, &to) {
+                    return self.error_dialog(format!("{}: {err}", display_path(&path)));
+                }
+                // Show the new name, selected
+                let dir = to.parent().map(Path::to_path_buf).unwrap_or_default();
+                let (refresh, _) = self.refresh_folder(&dir, Some(to));
+                return refresh;
+            }
+            DialogPage::Combine { first, dest, .. } => {
+                if let Some(dest_dir) =
+                    folder::resolve_typed_folder(&dest, folder::parent_dir(&first))
+                {
+                    return self.operation(Operation::Combine { first, dest_dir });
+                }
+            }
+            DialogPage::Error { .. } => {}
+        }
+        if self.finished_unattended() {
+            return self.exit();
+        }
+        Task::none()
+    }
+
+    /// Asks for a new name for the file or folder on disk at `path`.
+    fn rename_file_dialog<'a>(
+        &'a self,
+        path: &'a Path,
+        name: &'a str,
+    ) -> widget::Dialog<'a, Message> {
+        let space_xxs = theme::spacing().space_xxs;
+        let trimmed = name.trim();
+        let old = file_name_lossy(path);
+        let problem = if trimmed.is_empty() || trimmed == old {
+            Some(String::new())
+        } else {
+            invalid_name(trimmed).or_else(|| {
+                let taken = path.with_file_name(trimmed).symlink_metadata().is_ok();
+                taken.then(|| fl!("item-already-exists"))
+            })
+        };
+        let complete = problem.is_none().then_some(Message::DialogComplete);
+        let mut dialog = widget::dialog()
+            .title(fl!("rename-item", name = old))
+            .primary_action(
+                widget::button::suggested(fl!("rename-button")).on_press_maybe(complete.clone()),
+            )
+            .secondary_action(
+                widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+            )
+            .control(
+                widget::column::with_children([
+                    widget::text::body(fl!("new-name")).into(),
+                    widget::text_input("", name)
+                        .id(self.dialog_text_input.clone())
+                        .on_input(move |name| {
+                            Message::DialogUpdate(DialogPage::RenameFile {
+                                path: path.to_path_buf(),
+                                name,
+                            })
+                        })
+                        .on_submit_maybe(complete.map(|m| move |_| m.clone()))
+                        .into(),
+                ])
+                .spacing(space_xxs),
+            );
+        if let Some(problem) = problem.filter(|p| !p.is_empty()) {
+            dialog = dialog.control(widget::text::caption(problem));
+        }
+        dialog
+    }
+
+    /// Asks for a new name for the item `from` inside the archive of the tab `entity`.
+    fn rename_entry_dialog<'a>(
+        &'a self,
+        entity: Entity,
+        from: &'a str,
+        name: &'a str,
+    ) -> widget::Dialog<'a, Message> {
+        let space_xxs = theme::spacing().space_xxs;
+        let trimmed = name.trim();
+        let taken = || {
+            self.tab_model.data::<Tab>(entity).is_some_and(|tab| {
+                let to = join(parent(from), trimmed);
+                to != from
+                    && (tab.tree.is_dir(&to)
+                        || tab
+                            .listing
+                            .as_ref()
+                            .is_some_and(|l| l.entries.iter().any(|e| e.path == to)))
+            })
+        };
+        let problem = if trimmed.is_empty() || trimmed == file_name(from) {
+            Some(String::new())
+        } else {
+            invalid_name(trimmed).or_else(|| taken().then(|| fl!("item-already-exists")))
+        };
+        let complete = problem.is_none().then_some(Message::DialogComplete);
+        let mut dialog = widget::dialog()
+            .title(fl!("rename-item", name = file_name(from)))
+            .primary_action(
+                widget::button::suggested(fl!("rename-button")).on_press_maybe(complete.clone()),
+            )
+            .secondary_action(
+                widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+            )
+            .control(
+                widget::column::with_children([
+                    widget::text::body(fl!("new-name")).into(),
+                    widget::text_input("", name)
+                        .id(self.dialog_text_input.clone())
+                        .on_input(move |name| {
+                            Message::DialogUpdate(DialogPage::Rename {
+                                entity,
+                                from: from.to_string(),
+                                name,
+                            })
+                        })
+                        .on_submit_maybe(complete.map(|m| move |_| m.clone()))
+                        .into(),
+                ])
+                .spacing(space_xxs),
+            );
+        if let Some(problem) = problem.filter(|p| !p.is_empty()) {
+            dialog = dialog.tertiary_action(widget::text::body(problem));
+        }
+        dialog
+    }
+
+    /// Asks for the password `operation` needs; `wrong` when the last one was refused.
+    fn password_dialog<'a>(
+        &'a self,
+        operation: &'a Operation,
+        password: &'a str,
+        hidden: bool,
+        wrong: bool,
+    ) -> widget::Dialog<'a, Message> {
+        let space_xxs = theme::spacing().space_xxs;
+        let name = file_name_lossy(operation.archive());
+        let update = move |password: String, hidden: bool| {
+            Message::DialogUpdate(DialogPage::Password {
+                operation: Box::new(operation.clone()),
+                password,
+                hidden,
+                wrong,
+            })
+        };
+        let complete = (!password.is_empty()).then_some(Message::DialogComplete);
+        let mut controls = widget::column::with_capacity(2).spacing(space_xxs);
+        controls = controls.push(
+            widget::secure_input(
+                fl!("password"),
+                password,
+                Some(update(password.to_string(), !hidden)),
+                hidden,
+            )
+            .id(self.dialog_text_input.clone())
+            .on_input(move |password| update(password, hidden))
+            .on_submit_maybe(complete.clone().map(|m| move |_| m.clone())),
+        );
+        if wrong {
+            controls = controls.push(widget::text::body(fl!("wrong-password")));
+        }
+        widget::dialog()
+            .title(fl!("password-required"))
+            .icon(icon::from_name("dialog-password").size(64))
+            .body(fl!("password-required-body", name = name))
+            .control(controls)
+            .primary_action(widget::button::suggested(fl!("unlock")).on_press_maybe(complete))
+            .secondary_action(
+                widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+            )
+    }
+
+    /// Where to put the pieces of `source`, `total` bytes, and how large they are.
+    fn split_dialog<'a>(
+        &'a self,
+        page: &'a DialogPage,
+        source: &'a Path,
+        total: u64,
+        dest: &'a str,
+        size: &'a str,
+    ) -> widget::Dialog<'a, Message> {
+        let space_xxs = theme::spacing().space_xxs;
+        let update = dialog_updater(page);
+        let name = file_name_lossy(source);
+        // What the size makes, or why it cannot be used
+        let parsed = crate::split::parse_size(size);
+        let (note, valid) = match parsed {
+            None => (fl!("split-size-invalid"), false),
+            Some(volume) if volume >= total => (fl!("split-too-small", name = name.clone()), false),
+            Some(volume) => (
+                fl!(
+                    "split-volumes",
+                    count = total.div_ceil(volume),
+                    size = crate::split::format_volume(volume)
+                ),
+                true,
+            ),
+        };
+        let has_dest = folder::resolve_typed_folder(dest, folder::parent_dir(source)).is_some();
+        let complete = (valid && has_dest).then_some(Message::DialogComplete);
+        let preset = crate::split::PRESETS
+            .iter()
+            .position(|p| crate::split::parse_size(p) == parsed);
+
+        widget::dialog()
+            .title(fl!("split-title", name = name))
+            .icon(icon::from_name(Self::APP_ID).size(64))
+            .primary_action(
+                widget::button::suggested(fl!("split")).on_press_maybe(complete.clone()),
+            )
+            .secondary_action(
+                widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+            )
+            .control(
+                widget::column::with_children([
+                    widget::text::heading(fl!("split-to")).into(),
+                    widget::row::with_children([
+                        widget::text_input("", dest)
+                            .on_input(move |input| {
+                                update(&|p: &mut DialogPage| {
+                                    if let DialogPage::Split { dest, .. } = p {
+                                        dest.clone_from(&input);
+                                    }
+                                })
+                            })
+                            .into(),
+                        widget::button::standard(fl!("browse"))
+                            .on_press(Message::ChooseFiles(Chooser::DialogFolder, true))
+                            .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(space_xxs)
+                    .into(),
+                ])
+                .spacing(space_xxs),
+            )
+            .control(
+                widget::column::with_children([
+                    widget::text::heading(fl!("split-volume-size")).into(),
+                    widget::row::with_children([
+                        widget::text_input("10M", size)
+                            .id(self.dialog_text_input.clone())
+                            .on_input(move |input| {
+                                update(&|p: &mut DialogPage| {
+                                    if let DialogPage::Split { size, .. } = p {
+                                        size.clone_from(&input);
+                                    }
+                                })
+                            })
+                            .on_submit_maybe(complete.map(|m| move |_| m.clone()))
+                            .width(Length::Fill)
+                            .into(),
+                        Element::from(widget::dropdown(&crate::split::PRESETS, preset, |i| i)).map(
+                            move |index| {
+                                update(&|p: &mut DialogPage| {
+                                    if let DialogPage::Split { size, .. } = p {
+                                        *size = crate::split::PRESETS[index].to_string();
+                                    }
+                                })
+                            },
+                        ),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(space_xxs)
+                    .into(),
+                    widget::text::caption(note).into(),
+                ])
+                .spacing(space_xxs),
+            )
+    }
+
+    /// Where to join the `parts` pieces, `total` bytes, that start with `first`.
+    fn combine_dialog<'a>(
+        &'a self,
+        page: &'a DialogPage,
+        first: &'a Path,
+        parts: usize,
+        total: u64,
+        dest: &'a str,
+    ) -> widget::Dialog<'a, Message> {
+        let space_xxs = theme::spacing().space_xxs;
+        let update = dialog_updater(page);
+        let name = crate::split::combined_name(first).unwrap_or_default();
+        let count = parts as u64;
+        let complete = folder::resolve_typed_folder(dest, folder::parent_dir(first))
+            .map(|_| Message::DialogComplete);
+        widget::dialog()
+            .title(fl!("combine-title", name = name))
+            .icon(icon::from_name(Self::APP_ID).size(64))
+            .body(fl!(
+                "combine-parts",
+                count = count,
+                size = format_size(total)
+            ))
+            .primary_action(
+                widget::button::suggested(fl!("combine")).on_press_maybe(complete.clone()),
+            )
+            .secondary_action(
+                widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+            )
+            .control(
+                widget::column::with_children([
+                    widget::text::heading(fl!("combine-to")).into(),
+                    widget::row::with_children([
+                        widget::text_input("", dest)
+                            .id(self.dialog_text_input.clone())
+                            .on_input(move |input| {
+                                update(&|p: &mut DialogPage| {
+                                    if let DialogPage::Combine { dest, .. } = p {
+                                        dest.clone_from(&input);
+                                    }
+                                })
+                            })
+                            .on_submit_maybe(complete.map(|m| move |_| m.clone()))
+                            .into(),
+                        widget::button::standard(fl!("browse"))
+                            .on_press(Message::ChooseFiles(Chooser::DialogFolder, true))
+                            .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(space_xxs)
+                    .into(),
+                ])
+                .spacing(space_xxs),
+            )
+    }
+
+    /// Where to extract to, and how. The folder layout is offered for whole archives.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per field of DialogPage::Extract"
+    )]
+    fn extract_dialog<'a>(
+        &'a self,
+        page: &'a DialogPage,
+        entity: Entity,
+        title: &'a str,
+        dest: &'a str,
+        layout: ExtractLayout,
+        overwrite: OverwriteMode,
+        whole: bool,
+    ) -> widget::Dialog<'a, Message> {
+        let space_xxs = theme::spacing().space_xxs;
+        let update = dialog_updater(page);
+        let complete = self
+            .resolve_destination(entity, dest)
+            .map(|_| Message::DialogComplete);
+        let layout_selected = ExtractLayout::ALL.iter().position(|l| *l == layout);
+        let overwrite_selected = OverwriteMode::ALL.iter().position(|o| *o == overwrite);
+
+        let mut dialog = widget::dialog()
+            .title(title)
+            .icon(icon::from_name(Self::APP_ID).size(64))
+            .primary_action(
+                widget::button::suggested(fl!("extract")).on_press_maybe(complete.clone()),
+            )
+            .secondary_action(
+                widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+            )
+            .control(
+                widget::column::with_children([
+                    widget::text::heading(fl!("extract-to-label")).into(),
+                    widget::row::with_children([
+                        widget::text_input("", dest)
+                            .id(self.dialog_text_input.clone())
+                            .on_input(move |input| {
+                                update(&|p: &mut DialogPage| {
+                                    if let DialogPage::Extract { dest, .. } = p {
+                                        dest.clone_from(&input);
+                                    }
+                                })
+                            })
+                            .on_submit_maybe(complete.map(|m| move |_| m.clone()))
+                            .into(),
+                        widget::button::standard(fl!("browse"))
+                            .on_press(Message::ChooseFiles(Chooser::ExtractTo(entity), true))
+                            .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(space_xxs)
+                    .into(),
+                ])
+                .spacing(space_xxs),
+            );
+        if whole {
+            dialog = dialog.control(
+                widget::column::with_children([
+                    widget::text::heading(fl!("extract-layout")).into(),
+                    Element::from(widget::dropdown(
+                        &self.layout_labels,
+                        layout_selected,
+                        |i| i,
+                    ))
+                    .map(move |index| {
+                        update(&|p: &mut DialogPage| {
+                            if let DialogPage::Extract { layout, .. } = p {
+                                *layout = ExtractLayout::ALL[index];
+                            }
+                        })
+                    }),
+                ])
+                .spacing(space_xxs),
+            );
+        }
+        dialog.control(
+            widget::column::with_children([
+                widget::text::heading(fl!("existing-items")).into(),
+                Element::from(widget::dropdown(
+                    &self.overwrite_labels,
+                    overwrite_selected,
+                    |i| i,
+                ))
+                .map(move |index| {
+                    update(&|p: &mut DialogPage| {
+                        if let DialogPage::Extract { overwrite, .. } = p {
+                            *overwrite = OverwriteMode::ALL[index];
+                        }
+                    })
+                }),
+            ])
+            .spacing(space_xxs),
+        )
+    }
+
     fn new_archive_dialog_view<'a>(&'a self, page: &'a NewArchive) -> widget::Dialog<'a, Message> {
         let cosmic_theme::Spacing {
             space_xxs, space_s, ..
@@ -2698,19 +3243,11 @@ impl App {
             dialog = dialog.tertiary_action(widget::text::body(problem));
         }
 
-        // Contents
         let contents_text = match &page.sources[..] {
             [] => fl!("no-files-selected"),
             sources => {
-                let names: Vec<String> = sources
-                    .iter()
-                    .take(3)
-                    .map(|p| {
-                        p.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    })
-                    .collect();
+                let names: Vec<String> =
+                    sources.iter().take(3).map(|p| file_name_lossy(p)).collect();
                 let mut text = format!(
                     "{} — {}",
                     fl!("items", items = sources.len()),
@@ -2742,7 +3279,6 @@ impl App {
             .spacing(space_xxs),
         );
 
-        // Name and format
         let format_selected = ArchiveFormat::ALL.iter().position(|f| *f == page.format);
         dialog = dialog.control(
             widget::column::with_children([
@@ -2753,7 +3289,7 @@ impl App {
                         .on_input(move |name| {
                             update(&|p: &mut NewArchive| p.name.clone_from(&name))
                         })
-                        .on_submit_maybe(complete.clone().map(|m| move |_| m.clone()))
+                        .on_submit_maybe(complete.map(|m| move |_| m.clone()))
                         .into(),
                     Element::from(widget::dropdown(
                         &ArchiveFormat::ALL,
@@ -2771,7 +3307,6 @@ impl App {
             .spacing(space_xxs),
         );
 
-        // Location
         dialog = dialog.control(
             widget::column::with_children([
                 widget::text::heading(fl!("location")).into(),
@@ -2790,7 +3325,6 @@ impl App {
             .spacing(space_xxs),
         );
 
-        // Compression
         if page.format.supports_level() {
             let level_selected = CompressionLevel::ALL.iter().position(|l| *l == page.level);
             dialog = dialog.control(
@@ -2806,7 +3340,6 @@ impl App {
             );
         }
 
-        // Password
         if page.format.supports_password() {
             let mut column = widget::column::with_capacity(3).spacing(space_xxs);
             column = column.push(widget::text::heading(fl!("password-optional")));
@@ -2815,7 +3348,7 @@ impl App {
                     "",
                     page.password.as_str(),
                     Some(update(&|p: &mut NewArchive| {
-                        p.password_hidden = !p.password_hidden
+                        p.password_hidden = !p.password_hidden;
                     })),
                     page.password_hidden,
                 )
@@ -2885,43 +3418,11 @@ fn single_selected_file(tab: &Tab) -> Option<PathBuf> {
     item.fs_path.clone().filter(|p| p.is_file())
 }
 
-/// A typed folder: `~` stands for the home folder.
-fn expand_home(text: &str) -> PathBuf {
-    match text.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => dirs::home_dir().map_or_else(
-            || PathBuf::from(text),
-            |home| home.join(rest.trim_start_matches('/')),
-        ),
-        _ => PathBuf::from(text),
-    }
-}
-
-fn operation_has_password(operation: &Operation) -> bool {
-    match operation {
-        Operation::Extract { password, .. }
-        | Operation::Open { password, .. }
-        | Operation::Add { password, .. }
-        | Operation::Delete { password, .. }
-        | Operation::Rename { password, .. }
-        | Operation::Test { password, .. }
-        | Operation::Checksum { password, .. }
-        | Operation::Create { password, .. } => password.is_some(),
-        Operation::Split { .. } | Operation::Combine { .. } => false,
-    }
-}
-
-/// Implement [`Application`] to integrate with COSMIC.
 impl Application for App {
-    /// Default async executor to use with the app.
     type Executor = executor::Default;
-
-    /// Argument received
     type Flags = Flags;
-
-    /// Message type specific to our [`App`].
     type Message = Message;
 
-    /// The unique application ID to supply to the window manager.
     const APP_ID: &'static str = "io.github.KemonoElite.ArchiveUtility";
 
     fn core(&self) -> &Core {
@@ -2932,7 +3433,6 @@ impl Application for App {
         &mut self.core
     }
 
-    /// Creates the application, and optionally emits command on initialize.
     fn init(mut core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
         core.window.context_is_overlay = false;
         core.window.show_context = flags.config.show_details;
@@ -3024,7 +3524,7 @@ impl Application for App {
                 let dest = archive
                     .parent()
                     .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-                let tarball = folder::is_tarball_name(&tab_name(&archive));
+                let tarball = folder::is_tarball_name(&file_name_lossy(&archive));
                 let operation = Operation::Extract {
                     archive,
                     password: None,
@@ -3065,13 +3565,7 @@ impl Application for App {
             .nav_model
             .iter()
             .map(|id| {
-                let item = |label: String, action: NavMenuAction, enabled: bool| {
-                    if enabled {
-                        widget::menu::Item::Button(label, None, action)
-                    } else {
-                        widget::menu::Item::ButtonDisabled(label, None, action)
-                    }
-                };
+                let item = menu::menu_button_optional::<NavMenuAction>;
                 vec![
                     item(
                         fl!("open-in-new-tab"),
@@ -3170,9 +3664,11 @@ impl Application for App {
                 // Start where the new archive will be saved, or the extraction would go
                 let start = match self.dialog_pages.front() {
                     Some(DialogPage::NewArchive(page)) => Some(page.dest.clone()),
-                    Some(DialogPage::Extract { dest, .. })
-                    | Some(DialogPage::Split { dest, .. })
-                    | Some(DialogPage::Combine { dest, .. }) => Some(PathBuf::from(dest)),
+                    Some(
+                        DialogPage::Extract { dest, .. }
+                        | DialogPage::Split { dest, .. }
+                        | DialogPage::Combine { dest, .. },
+                    ) => Some(PathBuf::from(dest)),
                     _ => self.tab(None).map(|(_, t)| t.containing_dir()),
                 };
                 return file_chooser(chooser, folders, multiple, title, start);
@@ -3269,153 +3765,13 @@ impl Application for App {
             }
             Message::DialogCancel => {
                 self.dialog_pages.pop_front();
-                if self.exit_when_idle && self.pending.is_empty() && self.dialog_pages.is_empty() {
+                if self.finished_unattended() {
                     return self.exit();
                 }
             }
             Message::DialogComplete => {
-                let Some(page) = self.dialog_pages.pop_front() else {
-                    return Task::none();
-                };
-                match page {
-                    DialogPage::NewArchive(page) => {
-                        if page.problem().is_none() {
-                            let password = Some(page.password.clone())
-                                .filter(|p| !p.is_empty() && page.format.supports_password());
-                            let operation = Operation::Create {
-                                output: page.output(),
-                                sources: page.sources,
-                                format: page.format,
-                                level: page.level,
-                                password,
-                                encrypt_names: page.encrypt_names,
-                            };
-                            return self.operation(operation);
-                        }
-                    }
-                    DialogPage::Rename { entity, from, name } => {
-                        if let Some(tab) = self.tab_model.data::<Tab>(entity)
-                            && let Some(listing) = &tab.listing
-                        {
-                            let to = join(parent(&from), name.trim());
-                            let pairs = tab.tree.rename_pairs(&listing.entries, &from, &to);
-                            if !pairs.is_empty() {
-                                let operation = Operation::Rename {
-                                    archive: tab.path.clone(),
-                                    password: tab.password.clone(),
-                                    pairs,
-                                };
-                                return self.operation(operation);
-                            }
-                        }
-                    }
-                    DialogPage::DeleteFiles { paths } => {
-                        let count = paths.len();
-                        return cosmic::task::future(async move {
-                            let result = tokio::task::spawn_blocking(move || {
-                                crate::trash::delete_permanently(&paths)
-                            })
-                            .await
-                            .unwrap_or_else(|err| Err(err.to_string()));
-                            Message::DeletedPermanently(count, result)
-                        });
-                    }
-                    DialogPage::Delete { entity, .. } => {
-                        if let Some(tab) = self.tab_model.data::<Tab>(entity) {
-                            let entries = tab.selected_command_paths();
-                            if !entries.is_empty() {
-                                let operation = Operation::Delete {
-                                    archive: tab.path.clone(),
-                                    password: tab.password.clone(),
-                                    entries,
-                                };
-                                return self.operation(operation);
-                            }
-                        }
-                    }
-                    DialogPage::Password {
-                        operation,
-                        password,
-                        ..
-                    } => {
-                        if !password.is_empty() {
-                            // Remember the password for every tab showing this archive
-                            let archive = operation.archive().to_path_buf();
-                            let entities: Vec<Entity> = self.tab_model.iter().collect();
-                            for entity in entities {
-                                if let Some(tab) = self.tab_model.data_mut::<Tab>(entity)
-                                    && tab.path == archive
-                                {
-                                    tab.password = Some(password.clone());
-                                }
-                            }
-                            return self.operation(operation.with_password(password));
-                        }
-                    }
-                    DialogPage::Extract {
-                        entity,
-                        dest,
-                        layout,
-                        overwrite,
-                        ..
-                    } => {
-                        if let Some(dest) = self.resolve_destination(entity, &dest) {
-                            return self.extract_with(entity, dest, layout, overwrite);
-                        }
-                    }
-                    DialogPage::Split {
-                        source, dest, size, ..
-                    } => {
-                        if let Some(volume_size) = crate::split::parse_size(&size) {
-                            return self.operation(Operation::Split {
-                                source,
-                                dest_dir: expand_home(dest.trim()),
-                                volume_size,
-                            });
-                        }
-                    }
-                    DialogPage::DeleteTemp { paths, .. } => {
-                        let count = paths.len() as u64;
-                        let mut failed = 0u64;
-                        for path in &paths {
-                            let removed = if path.is_dir() {
-                                std::fs::remove_dir_all(path)
-                            } else {
-                                std::fs::remove_file(path)
-                            };
-                            if removed.is_err() {
-                                failed += 1;
-                            }
-                        }
-                        return self.toast(widget::Toast::new(if failed == 0 {
-                            fl!("temp-files-deleted", items = count)
-                        } else {
-                            fl!("temp-files-failed", items = failed)
-                        }));
-                    }
-                    DialogPage::RenameFile { path, name } => {
-                        let to = path.with_file_name(name.trim());
-                        if to.symlink_metadata().is_ok() {
-                            return self.error_dialog(fl!("item-already-exists"));
-                        }
-                        if let Err(err) = std::fs::rename(&path, &to) {
-                            return self.error_dialog(format!("{}: {err}", display_path(&path)));
-                        }
-                        // Show the new name, selected
-                        let dir = to.parent().map(Path::to_path_buf).unwrap_or_default();
-                        let (refresh, _) = self.refresh_folder(&dir, Some(to));
-                        return refresh;
-                    }
-                    DialogPage::Combine { first, dest, .. } => {
-                        return self.operation(Operation::Combine {
-                            first,
-                            dest_dir: expand_home(dest.trim()),
-                        });
-                    }
-                    DialogPage::Error { .. } => {}
-                }
-                if self.exit_when_idle && self.pending.is_empty() && self.dialog_pages.is_empty() {
-                    return self.exit();
+                if let Some(page) = self.dialog_pages.pop_front() {
+                    return self.dialog_complete(page);
                 }
             }
             Message::DialogUpdate(page) => {
@@ -3561,7 +3917,9 @@ impl Application for App {
                 }
             }
             Message::ModifiersChanged(modifiers) => self.modifiers = modifiers,
-            Message::ToolkitChanged => return self.apply_toolkit(),
+            Message::ToolkitChanged | Message::SystemThemeModeChange => {
+                return self.apply_toolkit();
+            }
             Message::RefreshIcons => {
                 crate::mime_icon::clear_cache();
                 let entities: Vec<Entity> = self.tab_model.iter().collect();
@@ -3602,7 +3960,7 @@ impl Application for App {
                 // The folder watcher refreshes the list
                 Ok(()) => {
                     let text = match &paths[..] {
-                        [path] => fl!("trashed-one", name = tab_name(path)),
+                        [path] => fl!("trashed-one", name = file_name_lossy(path)),
                         _ => fl!("trashed-many", items = paths.len()),
                     };
                     let toast = widget::Toast::new(text).action(fl!("undo"), move |_| {
@@ -3619,10 +3977,7 @@ impl Application for App {
             },
             Message::UndoTrash(paths, since) => {
                 return cosmic::task::future(async move {
-                    let result =
-                        tokio::task::spawn_blocking(move || crate::trash::restore(&paths, since))
-                            .await
-                            .unwrap_or_else(|err| Err(err.to_string()));
+                    let result = blocking(move || crate::trash::restore(&paths, since)).await;
                     Message::Restored(result)
                 });
             }
@@ -3663,13 +4018,7 @@ impl Application for App {
                     }
                     let mut tasks = vec![self.update_title()];
                     if let Some(tab::Command::ScrollTo(y)) = scroll {
-                        tasks.push(scrollable::scroll_to(
-                            scrollable_id,
-                            AbsoluteOffset {
-                                x: None,
-                                y: Some(y),
-                            },
-                        ));
+                        tasks.push(scroll_to(scrollable_id, y));
                     }
                     return Task::batch(tasks);
                 }
@@ -3731,7 +4080,6 @@ impl Application for App {
             Message::Surface(action) => {
                 return cosmic::task::message(cosmic::Action::Surface(action));
             }
-            Message::SystemThemeModeChange => return self.apply_toolkit(),
             Message::TabActivate(entity) => {
                 self.tab_model.activate(entity);
                 self.sync_nav();
@@ -3816,116 +4164,15 @@ impl Application for App {
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
         let page = self.dialog_pages.front()?;
-        let cosmic_theme::Spacing { space_xxs, .. } = theme::spacing();
-
         let dialog = match page {
             DialogPage::NewArchive(new_archive) => self.new_archive_dialog_view(new_archive),
-            DialogPage::RenameFile { path, name } => {
-                let trimmed = name.trim();
-                let old = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let target = path.with_file_name(trimmed);
-                let problem = if trimmed.is_empty() || trimmed == old {
-                    Some(String::new())
-                } else if trimmed == "." || trimmed == ".." {
-                    Some(fl!("name-invalid", filename = trimmed))
-                } else if trimmed.contains('/') {
-                    Some(fl!("name-no-slashes"))
-                } else if target.symlink_metadata().is_ok() {
-                    Some(fl!("item-already-exists"))
-                } else {
-                    None
-                };
-                let complete = problem.is_none().then_some(Message::DialogComplete);
-                let mut dialog = widget::dialog()
-                    .title(fl!("rename-item", name = old))
-                    .primary_action(
-                        widget::button::suggested(fl!("rename-button"))
-                            .on_press_maybe(complete.clone()),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
-                    .control(
-                        widget::column::with_children([
-                            widget::text::body(fl!("new-name")).into(),
-                            widget::text_input("", name.as_str())
-                                .id(self.dialog_text_input.clone())
-                                .on_input(move |name| {
-                                    Message::DialogUpdate(DialogPage::RenameFile {
-                                        path: path.clone(),
-                                        name,
-                                    })
-                                })
-                                .on_submit_maybe(complete.map(|m| move |_| m.clone()))
-                                .into(),
-                        ])
-                        .spacing(space_xxs),
-                    );
-                if let Some(problem) = problem.filter(|p| !p.is_empty()) {
-                    dialog = dialog.control(widget::text::caption(problem));
-                }
-                dialog
-            }
+            DialogPage::RenameFile { path, name } => self.rename_file_dialog(path, name),
             DialogPage::Rename { entity, from, name } => {
-                let trimmed = name.trim();
-                let exists = self.tab_model.data::<Tab>(*entity).is_some_and(|tab| {
-                    let to = join(parent(from), trimmed);
-                    to != *from
-                        && (tab.tree.is_dir(&to)
-                            || tab
-                                .listing
-                                .as_ref()
-                                .is_some_and(|l| l.entries.iter().any(|e| e.path == to)))
-                });
-                let problem = if trimmed.is_empty() || trimmed == file_name(from) {
-                    Some(String::new())
-                } else if trimmed == "." || trimmed == ".." {
-                    Some(fl!("name-invalid", filename = trimmed))
-                } else if trimmed.contains('/') {
-                    Some(fl!("name-no-slashes"))
-                } else if exists {
-                    Some(fl!("item-already-exists"))
-                } else {
-                    None
-                };
-                let complete = problem.is_none().then_some(Message::DialogComplete);
-                let mut dialog = widget::dialog()
-                    .title(fl!("rename-item", name = file_name(from)))
-                    .primary_action(
-                        widget::button::suggested(fl!("rename-button"))
-                            .on_press_maybe(complete.clone()),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
-                    .control(
-                        widget::column::with_children([
-                            widget::text::body(fl!("new-name")).into(),
-                            widget::text_input("", name.as_str())
-                                .id(self.dialog_text_input.clone())
-                                .on_input(move |name| {
-                                    Message::DialogUpdate(DialogPage::Rename {
-                                        entity: *entity,
-                                        from: from.clone(),
-                                        name,
-                                    })
-                                })
-                                .on_submit_maybe(complete.map(|m| move |_| m.clone()))
-                                .into(),
-                        ])
-                        .spacing(space_xxs),
-                    );
-                if let Some(problem) = problem.filter(|p| !p.is_empty()) {
-                    dialog = dialog.tertiary_action(widget::text::body(problem));
-                }
-                dialog
+                self.rename_entry_dialog(*entity, from, name)
             }
             DialogPage::DeleteFiles { paths } => {
                 let body = match &paths[..] {
-                    [path] => fl!("delete-file-body", name = tab_name(path)),
+                    [path] => fl!("delete-file-body", name = file_name_lossy(path)),
                     _ => fl!("delete-files-body", items = paths.len()),
                 };
                 widget::dialog()
@@ -3963,158 +4210,13 @@ impl Application for App {
                 password,
                 hidden,
                 wrong,
-            } => {
-                let name = operation
-                    .archive()
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let complete = (!password.is_empty()).then_some(Message::DialogComplete);
-                let mut controls = widget::column::with_capacity(2).spacing(space_xxs);
-                controls = controls.push(
-                    widget::secure_input(
-                        fl!("password"),
-                        password.as_str(),
-                        Some(Message::DialogUpdate(DialogPage::Password {
-                            operation: operation.clone(),
-                            password: password.clone(),
-                            hidden: !*hidden,
-                            wrong: *wrong,
-                        })),
-                        *hidden,
-                    )
-                    .id(self.dialog_text_input.clone())
-                    .on_input(move |password| {
-                        Message::DialogUpdate(DialogPage::Password {
-                            operation: operation.clone(),
-                            password,
-                            hidden: *hidden,
-                            wrong: *wrong,
-                        })
-                    })
-                    .on_submit_maybe(complete.clone().map(|m| move |_| m.clone())),
-                );
-                if *wrong {
-                    controls = controls.push(widget::text::body(fl!("wrong-password")));
-                }
-                widget::dialog()
-                    .title(fl!("password-required"))
-                    .icon(icon::from_name("dialog-password").size(64))
-                    .body(fl!("password-required-body", name = name))
-                    .control(controls)
-                    .primary_action(
-                        widget::button::suggested(fl!("unlock")).on_press_maybe(complete),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
-            }
+            } => self.password_dialog(operation, password, *hidden, *wrong),
             DialogPage::Split {
                 source,
                 total,
                 dest,
                 size,
-            } => {
-                let update = move |f: &dyn Fn(&mut DialogPage)| {
-                    let mut page = page.clone();
-                    f(&mut page);
-                    Message::DialogUpdate(page)
-                };
-                let name = source
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                // What the size makes, or why it cannot be used
-                let parsed = crate::split::parse_size(size);
-                let (note, valid) = match parsed {
-                    None => (fl!("split-size-invalid"), false),
-                    Some(volume) if volume >= *total => {
-                        (fl!("split-too-small", name = name.clone()), false)
-                    }
-                    Some(volume) => (
-                        fl!(
-                            "split-volumes",
-                            count = total.div_ceil(volume),
-                            size = crate::split::format_volume(volume)
-                        ),
-                        true,
-                    ),
-                };
-                let complete =
-                    (valid && !dest.trim().is_empty()).then_some(Message::DialogComplete);
-                let preset = crate::split::PRESETS
-                    .iter()
-                    .position(|p| crate::split::parse_size(p) == parsed);
-
-                widget::dialog()
-                    .title(fl!("split-title", name = name))
-                    .icon(icon::from_name(Self::APP_ID).size(64))
-                    .primary_action(
-                        widget::button::suggested(fl!("split")).on_press_maybe(complete.clone()),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
-                    .control(
-                        widget::column::with_children([
-                            widget::text::heading(fl!("split-to")).into(),
-                            widget::row::with_children([
-                                widget::text_input("", dest.as_str())
-                                    .on_input(move |input| {
-                                        update(&|p: &mut DialogPage| {
-                                            if let DialogPage::Split { dest, .. } = p {
-                                                dest.clone_from(&input);
-                                            }
-                                        })
-                                    })
-                                    .into(),
-                                widget::button::standard(fl!("browse"))
-                                    .on_press(Message::ChooseFiles(Chooser::DialogFolder, true))
-                                    .into(),
-                            ])
-                            .align_y(Alignment::Center)
-                            .spacing(space_xxs)
-                            .into(),
-                        ])
-                        .spacing(space_xxs),
-                    )
-                    .control(
-                        widget::column::with_children([
-                            widget::text::heading(fl!("split-volume-size")).into(),
-                            widget::row::with_children([
-                                widget::text_input("10M", size.as_str())
-                                    .id(self.dialog_text_input.clone())
-                                    .on_input(move |input| {
-                                        update(&|p: &mut DialogPage| {
-                                            if let DialogPage::Split { size, .. } = p {
-                                                size.clone_from(&input);
-                                            }
-                                        })
-                                    })
-                                    .on_submit_maybe(complete.map(|m| move |_| m.clone()))
-                                    .width(Length::Fill)
-                                    .into(),
-                                Element::from(widget::dropdown(
-                                    &crate::split::PRESETS,
-                                    preset,
-                                    |i| i,
-                                ))
-                                .map(move |index| {
-                                    update(&|p: &mut DialogPage| {
-                                        if let DialogPage::Split { size, .. } = p {
-                                            *size = crate::split::PRESETS[index].to_string();
-                                        }
-                                    })
-                                }),
-                            ])
-                            .align_y(Alignment::Center)
-                            .spacing(space_xxs)
-                            .into(),
-                            widget::text::caption(note).into(),
-                        ])
-                        .spacing(space_xxs),
-                    )
-            }
+            } => self.split_dialog(page, source, *total, dest, size),
             DialogPage::DeleteTemp { paths, size } => widget::dialog()
                 .title(fl!("delete-temp-files"))
                 .icon(icon::from_name("user-trash-full").size(64))
@@ -4135,55 +4237,7 @@ impl Application for App {
                 parts,
                 total,
                 dest,
-            } => {
-                let update = move |f: &dyn Fn(&mut DialogPage)| {
-                    let mut page = page.clone();
-                    f(&mut page);
-                    Message::DialogUpdate(page)
-                };
-                let name = crate::split::combined_name(first).unwrap_or_default();
-                let count = *parts as u64;
-                let complete = (!dest.trim().is_empty()).then_some(Message::DialogComplete);
-                widget::dialog()
-                    .title(fl!("combine-title", name = name))
-                    .icon(icon::from_name(Self::APP_ID).size(64))
-                    .body(fl!(
-                        "combine-parts",
-                        count = count,
-                        size = format_size(*total)
-                    ))
-                    .primary_action(
-                        widget::button::suggested(fl!("combine")).on_press_maybe(complete.clone()),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
-                    .control(
-                        widget::column::with_children([
-                            widget::text::heading(fl!("combine-to")).into(),
-                            widget::row::with_children([
-                                widget::text_input("", dest.as_str())
-                                    .id(self.dialog_text_input.clone())
-                                    .on_input(move |input| {
-                                        update(&|p: &mut DialogPage| {
-                                            if let DialogPage::Combine { dest, .. } = p {
-                                                dest.clone_from(&input);
-                                            }
-                                        })
-                                    })
-                                    .on_submit_maybe(complete.map(|m| move |_| m.clone()))
-                                    .into(),
-                                widget::button::standard(fl!("browse"))
-                                    .on_press(Message::ChooseFiles(Chooser::DialogFolder, true))
-                                    .into(),
-                            ])
-                            .align_y(Alignment::Center)
-                            .spacing(space_xxs)
-                            .into(),
-                        ])
-                        .spacing(space_xxs),
-                    )
-            }
+            } => self.combine_dialog(page, first, *parts, *total, dest),
             DialogPage::Extract {
                 entity,
                 title,
@@ -4191,94 +4245,7 @@ impl Application for App {
                 layout,
                 overwrite,
                 whole,
-            } => {
-                // Borrows the page, so the closure is Copy and can be used for every field
-                let update = move |f: &dyn Fn(&mut DialogPage)| {
-                    let mut page = page.clone();
-                    f(&mut page);
-                    Message::DialogUpdate(page)
-                };
-                let resolved = self.resolve_destination(*entity, dest);
-                let complete = resolved.as_ref().map(|_| Message::DialogComplete);
-                let layout_selected = ExtractLayout::ALL.iter().position(|l| l == layout);
-                let overwrite_selected = OverwriteMode::ALL.iter().position(|o| o == overwrite);
-
-                let mut dialog = widget::dialog()
-                    .title(title.clone())
-                    .icon(icon::from_name(Self::APP_ID).size(64))
-                    .primary_action(
-                        widget::button::suggested(fl!("extract")).on_press_maybe(complete.clone()),
-                    )
-                    .secondary_action(
-                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
-                    )
-                    .control(
-                        widget::column::with_children([
-                            widget::text::heading(fl!("extract-to-label")).into(),
-                            widget::row::with_children([
-                                widget::text_input("", dest.as_str())
-                                    .id(self.dialog_text_input.clone())
-                                    .on_input(move |input| {
-                                        update(&|p: &mut DialogPage| {
-                                            if let DialogPage::Extract { dest, .. } = p {
-                                                dest.clone_from(&input);
-                                            }
-                                        })
-                                    })
-                                    .on_submit_maybe(complete.map(|m| move |_| m.clone()))
-                                    .into(),
-                                widget::button::standard(fl!("browse"))
-                                    .on_press(Message::ChooseFiles(
-                                        Chooser::ExtractTo(*entity),
-                                        true,
-                                    ))
-                                    .into(),
-                            ])
-                            .align_y(Alignment::Center)
-                            .spacing(space_xxs)
-                            .into(),
-                        ])
-                        .spacing(space_xxs),
-                    );
-                if *whole {
-                    dialog = dialog.control(
-                        widget::column::with_children([
-                            widget::text::heading(fl!("extract-layout")).into(),
-                            Element::from(widget::dropdown(
-                                &self.layout_labels,
-                                layout_selected,
-                                |i| i,
-                            ))
-                            .map(move |index| {
-                                update(&|p: &mut DialogPage| {
-                                    if let DialogPage::Extract { layout, .. } = p {
-                                        *layout = ExtractLayout::ALL[index];
-                                    }
-                                })
-                            }),
-                        ])
-                        .spacing(space_xxs),
-                    );
-                }
-                dialog.control(
-                    widget::column::with_children([
-                        widget::text::heading(fl!("existing-items")).into(),
-                        Element::from(widget::dropdown(
-                            &self.overwrite_labels,
-                            overwrite_selected,
-                            |i| i,
-                        ))
-                        .map(move |index| {
-                            update(&|p: &mut DialogPage| {
-                                if let DialogPage::Extract { overwrite, .. } = p {
-                                    *overwrite = OverwriteMode::ALL[index];
-                                }
-                            })
-                        }),
-                    ])
-                    .spacing(space_xxs),
-                )
-            }
+            } => self.extract_dialog(page, *entity, title, dest, *layout, *overwrite, *whole),
             DialogPage::Error { title, body } => widget::dialog()
                 .title(title.clone())
                 .icon(icon::from_name("dialog-error").size(64))
@@ -4435,7 +4402,6 @@ impl Application for App {
         elements
     }
 
-    /// Creates a view after each update.
     fn view(&self) -> Element<'_, Self::Message> {
         let cosmic_theme::Spacing {
             space_xxs, space_s, ..
@@ -4468,7 +4434,7 @@ impl Application for App {
             None => column = column.push(self.welcome_view()),
         }
 
-        // The toaster is added on top of an empty element to ensure that it does not override context menus
+        // On top of an empty element of its own, so toasts do not cover context menus
         column = column.push(widget::toaster(&self.toasts, widget::space::horizontal()));
 
         widget::DndDestination::for_data::<DroppedFiles>(column, |dropped, _action| {

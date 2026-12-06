@@ -13,11 +13,15 @@ use crate::archive::{ArchiveFormat, CompressionLevel, archive_stem, unique_path}
 use crate::checksum::{self, HashMethod};
 use crate::config::{ExtractLayout, OverwriteMode};
 use crate::fl;
-use crate::sevenzip::{self, Controller, Error, Invocation, ProgressFrom, password_arg};
+use crate::folder::display_name;
+use crate::sevenzip::{
+    self, Controller, Error, Invocation, ProgressFrom, known_password_arg, password_arg,
+};
 
 /// Switches shared by commands that report progress on stdout.
 const PROGRESS_SWITCHES: [&str; 4] = ["-bsp1", "-bso0", "-bse2", "-sccUTF-8"];
 
+/// A job the user started, described fully enough to run it again with a password.
 #[derive(Clone, Debug)]
 pub enum Operation {
     /// Extracts the whole archive, or the given entries, to `dest`.
@@ -46,6 +50,7 @@ pub enum Operation {
         temp_root: PathBuf,
         target: OpenTarget,
     },
+    /// Makes a new archive of `sources`.
     Create {
         output: PathBuf,
         sources: Vec<PathBuf>,
@@ -61,16 +66,19 @@ pub enum Operation {
         sources: Vec<PathBuf>,
         target_dir: String,
     },
+    /// Removes raw 7-Zip paths from the archive.
     Delete {
         archive: PathBuf,
         password: Option<String>,
         entries: Vec<String>,
     },
+    /// Renames items inside the archive, as `(from, to)` raw 7-Zip paths.
     Rename {
         archive: PathBuf,
         password: Option<String>,
         pairs: Vec<(String, String)>,
     },
+    /// Checks the archive's integrity (`7zz t`).
     Test {
         archive: PathBuf,
         password: Option<String>,
@@ -118,18 +126,11 @@ pub struct Outcome {
 }
 
 /// The file name, or the number of items, a checksum is calculated for.
-fn checksum_subject(names: &[PathBuf]) -> String {
+pub fn checksum_subject(names: &[PathBuf]) -> String {
     match names {
         [name] => display_name(name),
         names => fl!("items", items = names.len()),
     }
-}
-
-fn display_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || path.display().to_string(),
-        |n| n.to_string_lossy().into_owned(),
-    )
 }
 
 impl Operation {
@@ -166,6 +167,21 @@ impl Operation {
         self
     }
 
+    /// Whether a password was given, so a password error means it was wrong.
+    pub const fn has_password(&self) -> bool {
+        match self {
+            Self::Extract { password, .. }
+            | Self::Open { password, .. }
+            | Self::Add { password, .. }
+            | Self::Delete { password, .. }
+            | Self::Rename { password, .. }
+            | Self::Test { password, .. }
+            | Self::Checksum { password, .. }
+            | Self::Create { password, .. } => password.is_some(),
+            Self::Split { .. } | Self::Combine { .. } => false,
+        }
+    }
+
     /// Operations that change the archive, so open tabs must be reloaded.
     pub const fn modifies_archive(&self) -> bool {
         matches!(
@@ -174,6 +190,7 @@ impl Operation {
         )
     }
 
+    /// What the progress footer says while the operation runs.
     pub fn pending_text(&self) -> String {
         let name = display_name(self.archive());
         match self {
@@ -206,11 +223,13 @@ impl Operation {
         }
     }
 
+    /// What the toast says when the operation succeeded; empty for operations whose
+    /// result is shown another way.
     pub fn completed_text(&self) -> String {
         let name = display_name(self.archive());
         match self {
             Self::Extract { .. } => fl!("completed-extract", name = name),
-            Self::Open { .. } => String::new(),
+            Self::Open { .. } | Self::Checksum { .. } => String::new(),
             Self::Create { .. } => fl!("completed-create", name = name),
             Self::Add { sources, .. } => {
                 fl!("completed-add", items = sources.len(), name = name)
@@ -220,7 +239,6 @@ impl Operation {
             }
             Self::Rename { .. } => fl!("completed-rename", name = name),
             Self::Test { .. } => fl!("completed-test", name = name),
-            Self::Checksum { .. } => String::new(),
             Self::Split { .. } => fl!("completed-split", name = name),
             Self::Combine { first, .. } => fl!(
                 "completed-combine",
@@ -229,6 +247,13 @@ impl Operation {
         }
     }
 
+    /// Runs the operation with the 7-Zip at `bin`; `controller` reports progress and
+    /// cancels it.
+    ///
+    /// # Errors
+    ///
+    /// See [`sevenzip::run`]. An [`Operation::Create`] that fails leaves no partial
+    /// archive behind.
     pub async fn perform(self, bin: PathBuf, controller: Controller) -> Result<Outcome, Error> {
         match self {
             Self::Extract {
@@ -379,20 +404,12 @@ impl Operation {
             } => {
                 let main = Invocation::new(["d", "-spd"])
                     .args(PROGRESS_SWITCHES)
-                    .args(password.as_deref().map(|p| password_arg(Some(p))))
+                    .args(known_password_arg(password.as_deref()))
                     .arg("--")
                     .arg(&archive);
                 let (main, _list) = main.paths(&entries)?;
-                sevenzip::run(
-                    &bin,
-                    None,
-                    main,
-                    ProgressFrom::Stdout,
-                    password.is_some(),
-                    &controller,
-                )
-                .await
-                .map(|_| Outcome::default())
+                run_single(&bin, main, password.is_some(), &controller).await?;
+                Ok(Outcome::default())
             }
             Self::Rename {
                 archive,
@@ -401,21 +418,13 @@ impl Operation {
             } => {
                 let main = Invocation::new(["rn", "-spd"])
                     .args(PROGRESS_SWITCHES)
-                    .args(password.as_deref().map(|p| password_arg(Some(p))))
+                    .args(known_password_arg(password.as_deref()))
                     .arg("--")
                     .arg(&archive);
                 let flat: Vec<String> = pairs.into_iter().flat_map(|(a, b)| [a, b]).collect();
                 let (main, _list) = main.paths(&flat)?;
-                sevenzip::run(
-                    &bin,
-                    None,
-                    main,
-                    ProgressFrom::Stdout,
-                    password.is_some(),
-                    &controller,
-                )
-                .await
-                .map(|_| Outcome::default())
+                run_single(&bin, main, password.is_some(), &controller).await?;
+                Ok(Outcome::default())
             }
             Self::Test { archive, password } => {
                 let main = Invocation::new(["t"])
@@ -423,19 +432,29 @@ impl Operation {
                     .arg(password_arg(password.as_deref()))
                     .arg("--")
                     .arg(&archive);
-                sevenzip::run(
-                    &bin,
-                    None,
-                    main,
-                    ProgressFrom::Stdout,
-                    password.is_some(),
-                    &controller,
-                )
-                .await
-                .map(|_| Outcome::default())
+                run_single(&bin, main, password.is_some(), &controller).await?;
+                Ok(Outcome::default())
             }
         }
     }
+}
+
+/// Runs one 7-Zip process that reports progress on stdout.
+async fn run_single(
+    bin: &Path,
+    main: Invocation,
+    had_password: bool,
+    controller: &Controller,
+) -> Result<String, Error> {
+    sevenzip::run(
+        bin,
+        None,
+        main,
+        ProgressFrom::Stdout,
+        had_password,
+        controller,
+    )
+    .await
 }
 
 fn output_arg(dir: &Path) -> OsString {
@@ -484,7 +503,10 @@ fn extract_invocations(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fields of Operation::Extract, destructured by its only caller"
+)]
 async fn extract(
     bin: &Path,
     archive: &Path,
@@ -599,7 +621,10 @@ fn place(src: &Path, dst: &Path, mode: OverwriteMode) -> io::Result<PathBuf> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fields of Operation::Create, destructured by its only caller"
+)]
 async fn create(
     bin: &Path,
     output: &Path,
@@ -669,7 +694,7 @@ async fn create(
         }
     }
     let main = main.arg("--").arg(output).args(sources);
-    sevenzip::run(bin, None, main, ProgressFrom::Stdout, false, controller).await?;
+    run_single(bin, main, false, controller).await?;
     Ok(())
 }
 
@@ -683,20 +708,12 @@ async fn add(
 ) -> Result<(), Error> {
     let main = Invocation::new(["a", "-spd"])
         .args(PROGRESS_SWITCHES)
-        .args(password.map(|p| password_arg(Some(p))));
+        .args(known_password_arg(password));
 
     if target_dir.is_empty() {
         // 7-Zip stores absolute paths by their last component
         let main = main.arg("--").arg(archive).args(sources);
-        sevenzip::run(
-            bin,
-            None,
-            main,
-            ProgressFrom::Stdout,
-            password.is_some(),
-            controller,
-        )
-        .await?;
+        run_single(bin, main, password.is_some(), controller).await?;
         return Ok(());
     }
 
@@ -715,20 +732,15 @@ async fn add(
     }
     let top = target_dir.split('/').next().unwrap_or(target_dir);
     let main = main.arg("--").arg(archive).arg(top).cwd(staging.path());
-    sevenzip::run(
-        bin,
-        None,
-        main,
-        ProgressFrom::Stdout,
-        password.is_some(),
-        controller,
-    )
-    .await?;
+    run_single(bin, main, password.is_some(), controller).await?;
     Ok(())
 }
 
 /// Runs `7zz h` on `names` in `dir`, extracting them from `archive` first if given.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fields of Operation::Checksum, destructured by its only caller"
+)]
 async fn checksums(
     bin: &Path,
     method: HashMethod,
@@ -741,7 +753,7 @@ async fn checksums(
     temp_root: &Path,
     controller: &Controller,
 ) -> Result<Outcome, Error> {
-    // Removed when this returns, whatever happens
+    // Removed when dropped, whatever happens
     let mut staging = None;
     let cwd = match archive {
         Some(archive) => {
@@ -775,6 +787,7 @@ async fn checksums(
         .arg("--")
         .args(names.iter().map(|n| n.as_os_str().to_os_string()));
     let result = sevenzip::run(bin, None, main, ProgressFrom::Stderr, false, controller).await;
+    // The extracted copies are not needed past this point
     drop(staging);
     let stdout = result.map_err(|err| match err {
         Error::Failed(message) if message.contains("E_NOTIMPL") => {
