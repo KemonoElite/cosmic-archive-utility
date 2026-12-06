@@ -47,7 +47,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
-      options: --privileged
+      # The image's runtimes sit in a read-only overlayfs layer, where updating them
+      # fails with "Invalid cross-device link". A volume holds a writable copy.
+      options: --privileged --volume /var/lib/flatpak
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
