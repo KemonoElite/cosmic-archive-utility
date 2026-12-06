@@ -1,0 +1,80 @@
+name: Flatpak
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*", "[0-9]*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  APP_ID: io.github.KemonoElite.ArchiveUtility
+  # flatpak-builder-tools, pinned so a change there cannot change what is built
+  GENERATOR_URL: https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/9d86d336a39b9af38b86f114b6ce5820fe260f91/cargo/flatpak-cargo-generator.py
+
+jobs:
+  # flatpak-builder has no network while building, so every crate in Cargo.lock is
+  # listed as a source for it to download first
+  cargo-sources:
+    name: Cargo sources
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Generate flatpak/cargo-sources.json
+        run: |
+          python -m pip install aiohttp tomlkit
+          curl -fsSL -o flatpak-cargo-generator.py "$GENERATOR_URL"
+          python flatpak-cargo-generator.py Cargo.lock -o flatpak/cargo-sources.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-sources
+          path: flatpak/cargo-sources.json
+
+  flatpak:
+    name: Flatpak (${{ matrix.arch }})
+    needs: cargo-sources
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-sources
+          path: flatpak
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          manifest-path: flatpak/${{ env.APP_ID }}.json
+          bundle: ArchiveUtility-${{ matrix.arch }}.flatpak
+          artifact-name: ArchiveUtility-${{ matrix.arch }}
+          arch: ${{ matrix.arch }}
+          cache-key: flatpak-builder-${{ hashFiles('Cargo.lock', 'flatpak/*.json') }}
+
+  # A tag publishes the bundles on its GitHub release
+  release:
+    name: Attach to release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: flatpak
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ArchiveUtility-*
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: ArchiveUtility-*.flatpak
